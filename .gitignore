@@ -9,3 +9,4 @@ __pycache__/
 *.bak
 *.bak[0-9]
 _tmp_*
+.codegraph/

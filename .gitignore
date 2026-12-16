@@ -10,3 +10,4 @@ __pycache__/
 *.bak[0-9]
 _tmp_*
 .codegraph/
+docs/reviews/

@@ -197,9 +197,12 @@ back the code leaves the new tables in place (they are simply ignored).
 - OIDC callback consumes `state` once (server-side used set + cookie cleared),
   validates the ID token `nonce`, `aud`, `iss`, `exp` claims delivered over TLS
   by the token endpoint (payload claims are bound, not JWKS-signature-verified),
-  and requires the ID token `sub` to match userinfo. `email_verified=false` is
-  rejected; e-mail fallback to the seeded admin row only works while that
-  row's `oidc_sub` is blank (an already-bound e-mail cannot be re-claimed).
+  and requires the ID token `sub` to match userinfo. `email_verified` is not
+  enforced: authentik's built-in `email` scope mapping returns
+  `email_verified=false` for every self-hosted user, so trust comes from
+  IdP-managed accounts plus the stable `sub`; e-mail fallback to the seeded
+  admin row only works while that row's `oidc_sub` is blank (an already-bound
+  e-mail cannot be re-claimed).
 - Logout is POST-only (`/auth/logout`, CSRF-protected); GET `/logout` returns 404.
   There is no refresh token; re-login goes through OIDC again.
 - POST requests with an `Origin`/`Referer` header must match the scheme **and**

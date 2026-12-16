@@ -517,9 +517,6 @@ def upsert_oidc_user(schema, claims, now=None):
         raise WebError(400, "OIDC 未返回 sub")
     if not email:
         raise WebError(400, "OIDC 未返回 email，无法识别账号")
-    verified = claims.get("email_verified")
-    if verified is False or (isinstance(verified, str) and verified.lower() == "false"):
-        raise WebError(403, "OIDC 邮箱未验证，无法登录")
     rows = list_rows(schema["users"])
     match = None
     for r in rows:
@@ -1055,7 +1052,7 @@ def render_channels_page(ctx, schema):
                '<option value="telegram">Telegram（使用全局 Bot Token，仅需填 chat id）</option>'
                '<option value="webhook">Webhook（JSON + HMAC-SHA256 签名）</option></select>'
                '<label>名称</label><input type="text" name="name" maxlength="120" required placeholder="例如：主人 Telegram / 我的 Webhook">'
-               '<label>Telegram chat id（仅 Telegram）</label><input type="text" name="chat_id" maxlength="80" placeholder="例如 5648309582">'
+               '<label>Telegram chat id（仅 Telegram）</label><input type="text" name="chat_id" maxlength="80" placeholder="例如 123456789">'
                '<label>Webhook URL（仅 Webhook，需 https）</label><input type="url" name="webhook_url" maxlength="500" placeholder="https://example.com/hook">'
                '<label>Webhook 密钥（可选，HMAC-SHA256 签名用）</label><input type="text" name="webhook_secret" maxlength="200" autocomplete="off">'
                '<p><label class="inline"><input type="checkbox" name="enabled" value="1" checked> 启用</label></p>'

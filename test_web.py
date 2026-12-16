@@ -365,7 +365,7 @@ c_hdr = web.make_cookie("cm_session", "x", 60)
 check("session cookie attributes HttpOnly/SameSite",
       "HttpOnly" in c_hdr and "SameSite=Lax" in c_hdr and "Secure" not in c_hdr, c_hdr)
 old_base = web.WEBUI_BASE_URL
-web.WEBUI_BASE_URL = "https://carousell.hoelee.com"
+web.WEBUI_BASE_URL = "https://webui.example.test"
 c_secure = web.make_cookie("cm_session", "x", 60)
 web.WEBUI_BASE_URL = old_base
 check("cookie Secure when base URL is https", "Secure" in c_secure, c_secure)

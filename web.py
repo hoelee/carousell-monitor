@@ -43,7 +43,11 @@ DATA_DIR = monitor.DATA_DIR
 TELEGRAM_BOT_TOKEN = monitor.TELEGRAM_BOT_TOKEN
 UA = "carousell-monitor-web/1.0"
 SESSION_COOKIE = "cm_session"
-OIDC_COOKIE = "cm_oidc"
+OIDC_COOKIE_PREFIX = "cm_oidc_"
+# Legacy name kept for callers/tests that import it; actual cookies are
+# per-state (OIDC_COOKIE_PREFIX + state prefix) so parallel tabs do not clobber
+# each other.
+OIDC_COOKIE = OIDC_COOKIE_PREFIX
 
 REQUIRED_TABLES = {
     "settings": "Settings",
@@ -191,6 +195,80 @@ def verify_oidc_state(token, now=None):
     return data
 
 
+_OIDC_USED_LOCK = threading.Lock()
+_OIDC_USED_STATES = {}
+
+
+def oidc_cookie_name(state):
+    return OIDC_COOKIE_PREFIX + ("".join(ch for ch in str(state) if ch.isalnum()))[:12]
+
+
+def _prune_used_oidc_states(now):
+    for k, exp in list(_OIDC_USED_STATES.items()):
+        if exp <= now:
+            _OIDC_USED_STATES.pop(k, None)
+    # Hard cap: state cookies are short-lived; don't let memory grow unbounded.
+    if len(_OIDC_USED_STATES) > 2000:
+        for k in sorted(_OIDC_USED_STATES, key=_OIDC_USED_STATES.get)[:1000]:
+            _OIDC_USED_STATES.pop(k, None)
+
+
+def consume_oidc_state(state, exp, now=None):
+    """Mark a state consumed once. Returns False if it was already used.
+
+    The signed cm_oidc cookie is cleared on the response too; this server-side
+    set additionally rejects a replayed callback URL with a copied cookie.
+    """
+    now = int(now if now is not None else time.time())
+    with _OIDC_USED_LOCK:
+        _prune_used_oidc_states(now)
+        if state in _OIDC_USED_STATES:
+            return False
+        _OIDC_USED_STATES[state] = max(now + 1, int(exp or (now + 600)))
+        return True
+
+
+def parse_jwt_payload(token):
+    """Decode a JWT payload WITHOUT signature verification.
+
+    We only use this to bind the id_token claims (nonce, aud, iss, exp) to
+    this login. The token arrives directly from the TLS-authenticated token
+    endpoint of the configured issuer, same trust boundary as userinfo.
+    """
+    if not isinstance(token, str) or token.count(".") != 2:
+        raise WebError(400, "OIDC 未返回有效的 ID token")
+    try:
+        payload = json.loads(b64d(token.split(".")[1]).decode("utf-8"))
+    except Exception:
+        raise WebError(400, "OIDC ID token 无法解析")
+    if not isinstance(payload, dict):
+        raise WebError(400, "OIDC ID token 无效")
+    return payload
+
+
+def validate_id_token_claims(id_token, nonce, disc, now=None):
+    claims = parse_jwt_payload(id_token)
+    now = int(now if now is not None else time.time())
+    got_nonce = str(claims.get("nonce") or "")
+    if not nonce or not got_nonce or not hmac.compare_digest(got_nonce, str(nonce)):
+        raise WebError(400, "OIDC nonce 不匹配，请重新登录")
+    aud = claims.get("aud")
+    aud_list = aud if isinstance(aud, list) else [aud]
+    if OIDC_CLIENT_ID not in aud_list:
+        raise WebError(400, "OIDC ID token 受众不匹配")
+    want_iss = str(disc.get("issuer") or OIDC_ISSUER or "").rstrip("/")
+    got_iss = str(claims.get("iss") or "").rstrip("/")
+    if not want_iss or got_iss != want_iss:
+        raise WebError(400, "OIDC ID token 签发者不匹配")
+    try:
+        exp = int(claims.get("exp") or 0)
+    except (TypeError, ValueError):
+        exp = 0
+    if exp <= now - 60:
+        raise WebError(400, "OIDC ID token 已过期，请重新登录")
+    return claims
+
+
 # --------------------------------------------------------------------------- #
 # OIDC (authorization code + PKCE; confidential server-side client)
 # --------------------------------------------------------------------------- #
@@ -297,6 +375,8 @@ def oidc_fetch_userinfo(access_token):
 # --------------------------------------------------------------------------- #
 _SCHEMA_LOCK = threading.Lock()
 _SCHEMA_CACHE = {"ts": 0.0, "schema": None}
+_SCHEMA_LAST_ERROR = {"status": 503,
+                      "message": "数据库尚未初始化，请等待 monitor 容器完成启动后重试"}
 
 
 def resolve_schema(force=False):
@@ -310,14 +390,23 @@ def resolve_schema(force=False):
             for key, title in REQUIRED_TABLES.items():
                 tid = monitor._find_table_id(title)
                 if not tid:
+                    _SCHEMA_LAST_ERROR.update(
+                        status=503,
+                        message="数据库尚未初始化，请等待 monitor 容器完成启动后重试")
                     return None
                 schema[key] = tid
             schema["kw_fk_col"] = monitor.find_keyword_watch_fk(
                 schema["ignored_keywords"])
         except Exception:
+            _SCHEMA_LAST_ERROR.update(
+                status=502, message="数据库暂时不可用，请稍后重试")
             return None
         _SCHEMA_CACHE.update(ts=now, schema=schema)
         return schema
+
+
+def schema_unavailable_error():
+    return WebError(_SCHEMA_LAST_ERROR["status"], _SCHEMA_LAST_ERROR["message"])
 
 
 def invalidate_schema_cache():
@@ -396,9 +485,18 @@ def row_owner_id(row, default=0):
     return default
 
 
+def id_eq(a, b):
+    if a == b:
+        return True
+    try:
+        return int(a) == int(b)
+    except (TypeError, ValueError):
+        return False
+
+
 def find_user_by_id(users, uid):
     for u in users:
-        if u.get("Id") == uid:
+        if id_eq(u.get("Id"), uid):
             return u
     return None
 
@@ -419,16 +517,24 @@ def upsert_oidc_user(schema, claims, now=None):
         raise WebError(400, "OIDC 未返回 sub")
     if not email:
         raise WebError(400, "OIDC 未返回 email，无法识别账号")
+    verified = claims.get("email_verified")
+    if verified is False or (isinstance(verified, str) and verified.lower() == "false"):
+        raise WebError(403, "OIDC 邮箱未验证，无法登录")
     rows = list_rows(schema["users"])
     match = None
     for r in rows:
         if sub and str(r.get("oidc_sub") or "") == sub:
             match = r
             break
+    matched_by_email_seed = False
     if match is None:
         for r in rows:
             if (r.get("email") or "").strip().lower() == email:
+                existing_sub = str(r.get("oidc_sub") or "").strip()
+                if existing_sub and existing_sub != sub:
+                    raise WebError(409, "该邮箱已绑定其他 OIDC 登录身份，请联系管理员")
                 match = r
+                matched_by_email_seed = not existing_sub
                 break
     if match is not None:
         if not is_active_user(match):
@@ -440,7 +546,10 @@ def upsert_oidc_user(schema, claims, now=None):
             patch["email"] = email
         if (match.get("name") or "") != name:
             patch["name"] = name
-        if email == ADMIN_EMAIL and (match.get("role") or "") != "admin":
+        # Promote the seeded ADMIN_EMAIL row only when claimed by e-mail for
+        # the first time; never let an existing sub change e-mail to escalate.
+        if (matched_by_email_seed and email == ADMIN_EMAIL
+                and (match.get("role") or "") != "admin"):
             patch["role"] = "admin"
         patch["last_login_at"] = now_iso
         nc_patch(schema["users"], match["Id"], patch)
@@ -1165,7 +1274,7 @@ def parse_product_url_input(raw):
 
 def get_owned_record(schema, key, rid, ctx):
     for r in list_rows(schema[key]):
-        if r.get("Id") == rid and row_owner_id(r) == ctx["owner_id"]:
+        if id_eq(r.get("Id"), rid) and row_owner_id(r) == ctx["owner_id"]:
             return r
     raise WebError(404, "记录不存在")
 
@@ -1346,7 +1455,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         schema = resolve_schema()
         if not schema:
-            raise WebError(503, "数据库尚未初始化，请等待 monitor 容器完成启动后重试")
+            raise schema_unavailable_error()
         ctx = self._auth_or_redirect(schema)
         if ctx is None:
             return
@@ -1404,7 +1513,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         url = build_authorize_url(disc, state, nonce, challenge)
         data = {"state": state, "nonce": nonce, "verifier": verifier,
                 "exp": int(time.time()) + 600}
-        cookie = make_cookie(OIDC_COOKIE, sign_oidc_state(data), 600,
+        # Per-state cookie name lets parallel login tabs coexist; cookie is
+        # cleared on callback and state is also consumed server-side.
+        cookie = make_cookie(oidc_cookie_name(state), sign_oidc_state(data), 600,
                              path="/auth", http_only=True, same_site="Lax")
         self._redirect(url, status=302, cookies=[cookie])
 
@@ -1415,18 +1526,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         code = query.get("code") or ""
         state = query.get("state") or ""
-        cookies = parse_cookies(self.headers.get("Cookie", ""))
-        saved = verify_oidc_state(cookies.get(OIDC_COOKIE) or "")
-        if not saved or not state or not hmac.compare_digest(str(saved.get("state") or ""), state):
+        if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", state):
             self._respond(400, login_html(message="登录会话已过期或 state 不匹配，请重新登录"))
             return
-        clear_cookie = make_cookie(OIDC_COOKIE, "", 0, path="/auth")
+        cookie_name = oidc_cookie_name(state)
+        cookies = parse_cookies(self.headers.get("Cookie", ""))
+        saved = verify_oidc_state(cookies.get(cookie_name) or "")
+        if not saved or not hmac.compare_digest(str(saved.get("state") or ""), state):
+            self._respond(400, login_html(message="登录会话已过期或 state 不匹配，请重新登录"))
+            return
+        clear_cookie = make_cookie(cookie_name, "", 0, path="/auth")
+        if not consume_oidc_state(state, saved.get("exp")):
+            self._respond(400, login_html(message="登录会话已使用或已过期，请重新登录"),
+                          cookies=[clear_cookie])
+            return
         try:
+            disc = oidc_discover()
             token = oidc_exchange_code(code, saved.get("verifier"))
+            id_claims = validate_id_token_claims(
+                token.get("id_token"), saved.get("nonce"), disc)
             claims = oidc_fetch_userinfo(token.get("access_token"))
+            id_sub = str(id_claims.get("sub") or "")
+            info_sub = str(claims.get("sub") or "")
+            if id_sub and info_sub and id_sub != info_sub:
+                raise WebError(400, "OIDC 身份信息不一致，请重新登录")
             schema = resolve_schema()
             if not schema:
-                raise WebError(503, "数据库尚未初始化，请稍后重试登录")
+                raise schema_unavailable_error()
             user = upsert_oidc_user(schema, claims)
         except WebError as ex:
             self._respond(ex.status, login_html(message=ex.message),
@@ -1451,19 +1577,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _check_same_origin(self):
         origin = self.headers.get("Origin") or self.headers.get("Referer") or ""
         if not origin:
+            # CSRF token is still mandatory on every POST; some privacy modes
+            # strip both Origin and Referer, so don't break them outright.
             return
         try:
-            got = urllib.parse.urlsplit(origin).netloc.lower()
+            got = urllib.parse.urlsplit(origin)
         except Exception:
             raise WebError(403, "跨站请求被拒绝")
+        got_scheme = (got.scheme or "").lower()
+        got_netloc = (got.netloc or "").lower()
+        base = urllib.parse.urlsplit(WEBUI_BASE_URL)
+        base_scheme = (base.scheme or "").lower()
+        if not got_scheme or not got_netloc:
+            raise WebError(403, "跨站请求被拒绝")
+        if base_scheme and got_scheme != base_scheme:
+            raise WebError(403, "跨站请求被拒绝")
         allowed = set()
-        base_netloc = urllib.parse.urlsplit(WEBUI_BASE_URL).netloc.lower()
+        base_netloc = (base.netloc or "").lower()
         if base_netloc:
             allowed.add(base_netloc)
         host = (self.headers.get("Host") or "").strip().lower()
         if host:
             allowed.add(host)
-        if not got or got not in allowed:
+        if got_netloc not in allowed:
             raise WebError(403, "跨站请求被拒绝")
 
     def _handle_post(self):
@@ -1472,7 +1608,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         form = self._read_form()
         schema = resolve_schema()
         if not schema:
-            raise WebError(503, "数据库尚未初始化，请等待 monitor 容器完成启动后重试")
+            raise schema_unavailable_error()
         ctx = self._auth_or_redirect(schema)
         if ctx is None:
             return
@@ -1587,7 +1723,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             rid = int(m.group(1))
             row = None
             for r in list_rows(schema["ignored_keywords"]):
-                if r.get("Id") == rid:
+                if id_eq(r.get("Id"), rid):
                     row = r
                     break
             if not row:
@@ -1673,7 +1809,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         row = get_owned_record(schema, "settings", rid, ctx)
         fk = schema.get("kw_fk_col")
         kw_ids = [r["Id"] for r in list_rows(schema["ignored_keywords"])
-                  if keyword_watch_id(r, fk) == rid]
+                  if id_eq(keyword_watch_id(r, fk), rid)]
         if kw_ids:
             nc_delete(schema["ignored_keywords"], kw_ids)
         nc_delete(schema["settings"], [row["Id"]])

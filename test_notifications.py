@@ -506,6 +506,88 @@ check("watch_id + notified false", inserted[0]["watch_id"] == 5 and
       inserted[0]["notified"] is False)
 check("new_this_tick=1", extra.get("new_this_tick") == 1, f"{extra}")
 
+# --------------------------------------------------------------------------- #
+print("\n[10] webhook DNS pinning (no second hostname resolution)")
+m10 = load_monitor()
+m10.WEBHOOK_ALLOW_PRIVATE_IP = True
+m10.WEBHOOK_MAX_RETRIES = 0
+m10.WEBHOOK_TIMEOUT_SECONDS = 2
+hsrv2 = hs.ThreadingHTTPServer(("127.0.0.1", 0), HookHandler)
+hport2 = hsrv2.server_address[1]
+threading.Thread(target=hsrv2.serve_forever, daemon=True).start()
+
+orig_gai = m10.socket.getaddrinfo
+gai_hosts = []
+
+
+def fake_gai(host, port, *a, **kw):
+    gai_hosts.append(str(host))
+    if str(host) == "hook.test":
+        # First lookup = public-looking local test IP; any later lookup of the
+        # hostname would rebind to a different address and fail to connect.
+        if gai_hosts.count("hook.test") == 1:
+            return orig_gai("127.0.0.1", port, *a, **kw)
+        return orig_gai("127.0.0.2", port, *a, **kw)
+    return orig_gai(host, port, *a, **kw)
+
+
+m10.socket.getaddrinfo = fake_gai
+HookHandler.requests = []
+HookHandler.response_code = 200
+st, code, detail = m10.send_webhook(
+    f"http://hook.test:{hport2}/pinned", "", "channel.test", body, "d-pin")
+m10.socket.getaddrinfo = orig_gai
+hsrv2.shutdown()
+hsrv2.server_close()
+check("pinned-IP webhook still delivered", st == "sent" and code == 200,
+      f"{st}/{code}/{detail}")
+check("hostname resolved exactly once (connection used pinned IP)",
+      gai_hosts.count("hook.test") == 1, f"{gai_hosts}")
+check("request Host header keeps original hostname",
+      bool(HookHandler.requests) and
+      HookHandler.requests[0]["headers"].get("Host", "").startswith("hook.test"),
+      str(HookHandler.requests[0]["headers"].get("Host") if HookHandler.requests else ""))
+
+# --------------------------------------------------------------------------- #
+print("\n[11] migration/seed idempotency (admin claim, owner backfill, marker)")
+m11 = load_monitor()
+db11 = FakeDB({"U": [], "S": [{"Id": 1, "owner_id": 0}],
+               "IS": [{"Id": 2, "owner_id": None}],
+               "IL": [{"Id": 3, "owner_id": ""}], "C": [],
+               "IK": [{"Id": 4, "watch_id": None, "nc_x___Settings_id": 7}]})
+m11.nc = db11
+schema11 = {"users": "U", "settings": "S", "ignored_sellers": "IS",
+            "ignored_listings": "IL", "channels": "C", "ignored_keywords": "IK",
+            "logs": "LOG", "kw_fk_col": "nc_x___Settings_id", "admin_id": 0}
+a1 = m11.ensure_admin_user("U")
+a2 = m11.ensure_admin_user("U")
+check("ensure_admin_user seeds one admin idempotently",
+      a1 and a2 and a1["Id"] == a2["Id"] and len(db11.tables["U"]) == 1 and
+      a1.get("role") == "admin", f"{db11.tables['U']}")
+aid = m11.migrate_legacy_owner(schema11)
+schema11["admin_id"] = aid
+check("legacy blank owner_id backfilled to admin",
+      aid and all(db11.tables[t][0]["owner_id"] == aid for t in ("S", "IS", "IL")),
+      f"{aid} / {[db11.tables[t][0] for t in ('S','IS','IL')]}")
+m11.migrate_legacy_owner(schema11)
+check("second migrate call is idempotent",
+      len(db11.tables["U"]) == 1 and db11.tables["S"][0]["owner_id"] == aid)
+n1 = m11._backfill_keyword_watch_ids("IK", "nc_x___Settings_id")
+n2 = m11._backfill_keyword_watch_ids("IK", "nc_x___Settings_id")
+check("keyword watch_id backfill once",
+      n1 == 1 and n2 == 0 and db11.tables["IK"][0]["watch_id"] == 7,
+      f"{n1}/{n2}/{db11.tables['IK'][0]}")
+marker = m11._legacy_tg_marker_path()
+check("marker starts absent", not os.path.exists(marker))
+m11.seed_legacy_telegram_channel(schema11, True)
+check("failed-seed retry path creates legacy telegram channel",
+      len(db11.tables["C"]) == 1 and os.path.exists(marker),
+      f"{db11.tables['C']} marker={os.path.exists(marker)}")
+db11.tables["C"] = []
+m11.seed_legacy_telegram_channel(schema11, True)
+check("deleted legacy channel is not resurrected after marker",
+      len(db11.tables["C"]) == 0 and os.path.exists(marker))
+
 print("\n" + "=" * 62)
 if FAILURES:
     print(f"FAILED ({len(FAILURES)}): " + "; ".join(FAILURES))

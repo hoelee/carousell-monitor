@@ -445,7 +445,8 @@ def _ensure_table(title, cols):
             continue
         col = existing[ctitle]
         opts = col.get("colOptions", {}).get("options") or []
-        if len(opts) >= len(CONDITIONS):
+        opt_titles = {str(o.get("title") or "").strip() for o in opts}
+        if set(CONDITIONS).issubset(opt_titles):
             continue
         opt_list = [{"title": c, "order": i + 1, "color": None}
                     for i, c in enumerate(CONDITIONS)]
@@ -575,14 +576,51 @@ def migrate_legacy_owner(schema):
     return admin_id
 
 
-def seed_legacy_telegram_channel(schema, channels_existed):
-    """On the first upgrade create a Telegram channel for the legacy env chat id.
+def _legacy_tg_marker_path():
+    return os.path.join(DATA_DIR, "legacy_tg_seeded")
 
-    Only runs when the NotificationChannels table is newly created, so deleting
-    the channel later does not resurrect it on restart.
+
+def _write_marker(path):
+    try:
+        tmp = path + ".tmp." + str(os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(iso_now() + "\n")
+        os.replace(tmp, path)
+    except Exception as e:
+        sys.stderr.write(f"write marker {path} failed: {e}\n")
+
+
+def seed_legacy_telegram_channel(schema, channels_existed):
+    """Create a Telegram channel for the legacy env chat id exactly once.
+
+    A persistent marker (DATA_DIR/legacy_tg_seeded) is written only after the
+    row exists. If the first insert fails after the table was created, the next
+    start sees channels_existed=True but no marker and zero rows, and retries.
+    Deleting the channel later does not resurrect it because the marker stays.
     """
-    if channels_existed or not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
         return
+    marker = _legacy_tg_marker_path()
+    if os.path.exists(marker):
+        return
+    rows = []
+    if channels_existed:
+        st, rows = nc_list_all(schema["channels"])
+        if st != 200:
+            sys.stderr.write(f"seed telegram channel skipped: list HTTP {st}\n")
+            return
+        if rows:
+            # Table already has channels: either a previous seed succeeded or
+            # the operator manages channels manually; never inject another row.
+            for r in rows:
+                if ((r.get("channel_type") or "").strip().lower() == "telegram"
+                        and str(r.get("chat_id") or "").strip() == str(TELEGRAM_CHAT_ID).strip()
+                        and int(r.get("owner_id") or 0) == int(schema.get("admin_id") or 0)):
+                    _write_marker(marker)
+                    return
+            _write_marker(marker)
+            return
+        # Zero rows after a previous failed seed attempt: fall through and retry.
     now = iso_now()
     row = {"owner_id": schema.get("admin_id") or 0, "channel_type": "telegram",
            "name": "Telegram (默认)", "enabled": True,
@@ -593,6 +631,7 @@ def seed_legacy_telegram_channel(schema, channels_existed):
         if st != 200:
             sys.stderr.write(f"seed telegram channel failed: {out}\n")
         else:
+            _write_marker(marker)
             sys.stderr.write("seeded legacy Telegram channel for admin\n")
     except Exception as e:
         sys.stderr.write(f"seed telegram channel failed: {e}\n")
@@ -1243,44 +1282,91 @@ def channel_label(channel):
     return ctype or "?"
 
 
-def validate_webhook_url(url, allow_private=None):
-    """SSRF guard for user-supplied webhook URLs. Returns (ok, reason)."""
+def resolve_webhook_target(url, allow_private=None):
+    """Validate a webhook URL and resolve ONE pinned IP. Returns (ok, reason, target).
+
+    Resolving here and connecting to target["ip"] (instead of re-resolving the
+    hostname in http.client) closes the DNS-rebinding TOCTOU window: an attacker
+    controlling DNS cannot pass the public-IP check and then point the actual
+    connection at loopback/RFC1918/metadata.
+    """
     if allow_private is None:
         allow_private = WEBHOOK_ALLOW_PRIVATE_IP
     if not isinstance(url, str) or not url.strip():
-        return False, "URL 不能为空"
+        return False, "URL 不能为空", None
     try:
-        p = urllib.parse.urlsplit(url.strip())
+        u = urllib.parse.urlsplit(url.strip())
     except Exception:
-        return False, "URL 无效"
-    if p.scheme not in ("http", "https"):
-        return False, "只允许 http/https URL"
-    if not p.hostname:
-        return False, "URL 缺少主机名"
-    if p.username or p.password:
-        return False, "URL 不能包含用户名或密码"
-    if p.scheme == "http" and not allow_private:
-        return False, "默认只允许 https://（如需 http 请设置 WEBHOOK_ALLOW_PRIVATE_IP=true）"
+        return False, "URL 无效", None
+    if u.scheme not in ("http", "https"):
+        return False, "只允许 http/https URL", None
+    if not u.hostname:
+        return False, "URL 缺少主机名", None
+    if u.username or u.password:
+        return False, "URL 不能包含用户名或密码", None
+    if u.scheme == "http" and not allow_private:
+        return False, "默认只允许 https://（如需 http 请设置 WEBHOOK_ALLOW_PRIVATE_IP=true）", None
     try:
-        port = p.port or (443 if p.scheme == "https" else 80)
+        port = u.port or (443 if u.scheme == "https" else 80)
     except ValueError:
-        return False, "端口无效"
+        return False, "端口无效", None
+    if port <= 0 or port > 65535:
+        return False, "端口无效", None
     try:
-        infos = socket.getaddrinfo(p.hostname, port, type=socket.SOCK_STREAM)
+        infos = socket.getaddrinfo(u.hostname, port, type=socket.SOCK_STREAM)
     except Exception:
-        return False, "域名无法解析"
+        return False, "域名无法解析", None
     if not infos:
-        return False, "域名无法解析"
-    if not allow_private:
-        for info in infos:
-            try:
-                ip = ipaddress.ip_address(str(info[4][0]).split("%")[0])
-            except ValueError:
-                continue
-            if (ip.is_private or ip.is_loopback or ip.is_link_local
-                    or ip.is_multicast or ip.is_reserved or ip.is_unspecified):
-                return False, "URL 指向内网或保留地址，已拒绝"
-    return True, ""
+        return False, "域名无法解析", None
+    chosen = None
+    for info in infos:
+        raw_ip = str(info[4][0]).split("%")[0]
+        try:
+            ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if not allow_private and (
+                ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_multicast or ip.is_reserved or ip.is_unspecified):
+            return False, "URL 指向内网或保留地址，已拒绝", None
+        if chosen is None:
+            chosen = raw_ip
+    if chosen is None:
+        return False, "域名无法解析", None
+    return True, "", {"scheme": u.scheme, "hostname": u.hostname,
+                      "port": port, "ip": chosen}
+
+
+def validate_webhook_url(url, allow_private=None):
+    """SSRF guard for user-supplied webhook URLs. Returns (ok, reason)."""
+    ok, reason, _target = resolve_webhook_target(url, allow_private)
+    return ok, reason
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection that connects to a pre-validated IP (Host stays hostname)."""
+
+    def __init__(self, host, port, pinned_ip, timeout):
+        super().__init__(host, port, timeout=timeout)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        self.sock = socket.create_connection((self._pinned_ip, self.port),
+                                             self.timeout, self.source_address)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinned to an IP but still verifying the real hostname."""
+
+    def __init__(self, host, port, pinned_ip, timeout):
+        super().__init__(host, port, timeout=timeout)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        sock = socket.create_connection((self._pinned_ip, self.port),
+                                        self.timeout, self.source_address)
+        # SNI + certificate hostname verification use the URL hostname, not the IP.
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
 
 
 def webhook_signature(secret, timestamp, raw_body):
@@ -1290,19 +1376,31 @@ def webhook_signature(secret, timestamp, raw_body):
                                 hashlib.sha256).hexdigest()
 
 
-def _webhook_post_once(url, body, headers, connect_timeout, read_timeout):
+def _webhook_post_once(url, body, headers, connect_timeout, read_timeout,
+                       pinned_ip=None):
     """One POST. Returns (kind, status, detail).
 
     kind = connect_failed (safe to retry) | ambiguous (MAYBE delivered) |
            response (status is authoritative).
+    pinned_ip: IP already validated+resolved by resolve_webhook_target(); used
+    verbatim for the TCP connection so DNS is never consulted a second time.
     """
     p = urllib.parse.urlsplit(url)
     port = p.port or (443 if p.scheme == "https" else 80)
     path = p.path or "/"
     if p.query:
         path += "?" + p.query
-    cls = http.client.HTTPSConnection if p.scheme == "https" else http.client.HTTPConnection
-    conn = cls(p.hostname, port, timeout=connect_timeout)
+    if not pinned_ip:
+        ok, reason, target = resolve_webhook_target(url)
+        if not ok:
+            return "connect_failed", None, reason
+        pinned_ip = target["ip"]
+    if p.scheme == "https":
+        conn = _PinnedHTTPSConnection(p.hostname, port, pinned_ip,
+                                      timeout=connect_timeout)
+    else:
+        conn = _PinnedHTTPConnection(p.hostname, port, pinned_ip,
+                                     timeout=connect_timeout)
     try:
         conn.connect()
     except Exception as e:
@@ -1332,9 +1430,10 @@ def _webhook_post_once(url, body, headers, connect_timeout, read_timeout):
 
 def send_webhook(url, secret, event, body_bytes, delivery_id):
     """POST a signed webhook. Returns (status, http_status, detail)."""
-    ok, reason = validate_webhook_url(url)
+    ok, reason, target = resolve_webhook_target(url)
     if not ok:
         return "failed_permanent", None, reason
+    pinned_ip = target["ip"]
     ts = str(int(time.time()))
     headers = {
         "User-Agent": UA,
@@ -1350,7 +1449,8 @@ def send_webhook(url, secret, event, body_bytes, delivery_id):
     last_status, last_detail = None, ""
     for attempt in range(WEBHOOK_MAX_RETRIES + 1):
         kind, status, detail = _webhook_post_once(
-            url.strip(), body_bytes, headers, connect_timeout, WEBHOOK_TIMEOUT_SECONDS)
+            url.strip(), body_bytes, headers, connect_timeout,
+            WEBHOOK_TIMEOUT_SECONDS, pinned_ip=pinned_ip)
         if kind == "ambiguous":
             sys.stderr.write(f"webhook ambiguous after connect (ASSUME_SENT): {detail}\n")
             return "assumed_sent", None, detail[:300]

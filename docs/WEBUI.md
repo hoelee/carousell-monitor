@@ -189,14 +189,24 @@ back the code leaves the new tables in place (they are simply ignored).
 **Session security:**
 
 - Cookies: `cm_session` (HMAC-signed JSON: uid, email, name, view_as, csrf, iat, exp),
-  `cm_oidc` (signed OIDC state+nonce+PKCE verifier, 10 min, path `/auth`).
+  and a per-login `cm_oidc_<state-prefix>` cookie (signed OIDC state+nonce+PKCE
+  verifier, 10 min, path `/auth`). The per-state name means parallel login tabs
+  do not overwrite each other.
 - `HttpOnly`, `SameSite=Lax`, and `Secure` automatically when `WEBUI_BASE_URL`
   starts with `https://`.
+- OIDC callback consumes `state` once (server-side used set + cookie cleared),
+  validates the ID token `nonce`, `aud`, `iss`, `exp` claims delivered over TLS
+  by the token endpoint (payload claims are bound, not JWKS-signature-verified),
+  and requires the ID token `sub` to match userinfo. `email_verified=false` is
+  rejected; e-mail fallback to the seeded admin row only works while that
+  row's `oidc_sub` is blank (an already-bound e-mail cannot be re-claimed).
 - Logout is POST-only (`/auth/logout`, CSRF-protected); GET `/logout` returns 404.
   There is no refresh token; re-login goes through OIDC again.
-- POST requests with an `Origin`/`Referer` header must match `WEBUI_BASE_URL`
-  or the request `Host` (covers browser CSRF beyond the token; reverse proxies
-  must forward the original `Host`).
+- POST requests with an `Origin`/`Referer` header must match the scheme **and**
+  host of `WEBUI_BASE_URL` (or the request `Host`); scheme mismatches are
+  rejected too. Missing both headers is still allowed only when the CSRF token
+  matches (some privacy modes strip both). Reverse proxies must forward the
+  original `Host` and set `WEBUI_BASE_URL` to the public https URL.
 
 ---
 
@@ -257,7 +267,11 @@ expected = "sha256=" + hmac.new(secret.encode(), f"{ts}.".encode() + raw_body, h
 - SSRF guard (`WEBHOOK_ALLOW_PRIVATE_IP=false` by default): only `https://`,
   public IP resolution, no username/password in URL. Set
   `WEBHOOK_ALLOW_PRIVATE_IP=true` only for trusted LAN targets (this also
-  allows `http://`).
+  allows `http://`). The resolved IP is pinned for the actual TCP connection
+  (Host header and TLS SNI/certificate verification still use the URL
+  hostname), closing the DNS-rebinding TOCTOU window between validation and
+  connect. Redirects are not followed. Re-verify `X-Carousell-Timestamp`
+  against your clock and dedupe `X-Carousell-Delivery` on the receiver side.
 - "发送测试" in the UI sends `channel.test` and records a `NotificationLogs`
   row; it does not consume the listing queue.
 

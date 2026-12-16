@@ -187,6 +187,7 @@ class OIDCHandler(http.server.BaseHTTPRequestHandler):
                 return
             self._send_json(200, {
                 "sub": "sub-" + email, "email": email,
+                "email_verified": True,
                 "name": {"admin@example.com": "Admin User",
                          "user1@example.com": "User One",
                          "user2@example.com": "User Two"}.get(email, email),
@@ -222,8 +223,19 @@ class OIDCHandler(http.server.BaseHTTPRequestHandler):
             return
         token = secrets.token_urlsafe(20)
         self.server.tokens[token] = info["email"]
+        base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        now = int(time.time())
+        nonce = "wrong-nonce" if getattr(self.server, "bad_nonce", False) else info["nonce"]
+        claims = {"iss": base, "aud": "client1", "sub": "sub-" + info["email"],
+                  "nonce": nonce, "iat": now, "exp": now + 300,
+                  "email": info["email"]}
+        def _b64j(obj):
+            return base64.urlsafe_b64encode(
+                json.dumps(obj, separators=(",", ":")).encode("utf-8")
+            ).rstrip(b"=").decode("ascii")
+        id_token = _b64j({"alg": "none", "typ": "JWT"}) + "." + _b64j(claims) + ".sig"
         self._send_json(200, {"access_token": token, "token_type": "Bearer",
-                              "expires_in": 3600})
+                              "expires_in": 3600, "id_token": id_token})
 
 
 oidc_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OIDCHandler)
@@ -231,6 +243,7 @@ oidc_srv.daemon_threads = True
 oidc_srv.next_email = "admin@example.com"
 oidc_srv.codes = {}
 oidc_srv.tokens = {}
+oidc_srv.bad_nonce = False
 oidc_port = oidc_srv.server_address[1]
 threading.Thread(target=oidc_srv.serve_forever, daemon=True).start()
 
@@ -338,6 +351,53 @@ r = anon.get("/auth/callback?code=x&state=bogus")
 check("callback with bogus state rejected 400",
       r.status == 400 and "state" in r.body)
 
+print("\n[1b] OIDC nonce + state replay + session/cookie hardening")
+badc = Client(base)
+oidc_srv.bad_nonce = True
+r = badc.get("/auth/login")
+oidc_srv.bad_nonce = False
+check("id_token nonce mismatch rejected 400",
+      r.status == 400 and "nonce" in r.body, f"{r.status}")
+check("expired session rejected",
+      web.read_session(web.make_session({"Id": 1, "email": "x@example.com"},
+                                        now=time.time() - web.SESSION_TTL_SECONDS - 10)) is None)
+c_hdr = web.make_cookie("cm_session", "x", 60)
+check("session cookie attributes HttpOnly/SameSite",
+      "HttpOnly" in c_hdr and "SameSite=Lax" in c_hdr and "Secure" not in c_hdr, c_hdr)
+old_base = web.WEBUI_BASE_URL
+web.WEBUI_BASE_URL = "https://carousell.hoelee.com"
+c_secure = web.make_cookie("cm_session", "x", 60)
+web.WEBUI_BASE_URL = old_base
+check("cookie Secure when base URL is https", "Secure" in c_secure, c_secure)
+unique_state = "state-" + secrets.token_urlsafe(12)
+check("OIDC state single-use consumed once",
+      web.consume_oidc_state(unique_state, int(time.time()) + 60) is True and
+      web.consume_oidc_state(unique_state, int(time.time()) + 60) is False)
+now_i = int(time.time())
+jwt_expired = (web.b64e(b'{"alg":"none"}') + "." +
+               web.b64e(json.dumps({"iss": web.OIDC_ISSUER, "aud": "client1",
+                                    "nonce": "n1", "exp": now_i - 3600}).encode()) + ".sig")
+try:
+    web.validate_id_token_claims(jwt_expired, "n1", {"issuer": web.OIDC_ISSUER})
+    expired_ok = False
+except web.WebError:
+    expired_ok = True
+check("expired id_token claims rejected", expired_ok)
+# email takeover: an existing row bound to another sub cannot be claimed by e-mail
+db.tables["U"].append({"Id": 500, "email": "victim@example.com",
+                       "oidc_sub": "sub-original-victim", "name": "Victim",
+                       "role": "user", "active": True,
+                       "created_at": "2026-12-01 00:00:00", "last_login_at": ""})
+victim_takeover = False
+try:
+    web.upsert_oidc_user(web.resolve_schema(),
+                         {"sub": "sub-attacker", "email": "victim@example.com",
+                          "email_verified": True, "name": "Attacker"})
+except web.WebError as ex:
+    victim_takeover = ex.status == 409
+check("email fallback refuses overwriting a bound oidc_sub", victim_takeover)
+check("victim row unchanged", [x for x in db.tables["U"] if x["Id"] == 500][0]["oidc_sub"] == "sub-original-victim")
+
 print("\n[2] admin OIDC login (first login claims admin row)")
 admin = Client(base)
 write_health({"last_run_epoch": int(time.time()), "ok": True, "error": ""})
@@ -390,6 +450,12 @@ r = u1.post("/watches", {"csrf": csrf1, "title": "EvilOrigin",
                          "interval": "5", "enabled": "1", "notify": "1"},
             headers={"Origin": "https://evil.example"})
 check("cross-origin POST rejected 403", r.status == 403 and
+      len(db.tables["S"]) == n_before, f"{r.status}")
+r = u1.post("/watches", {"csrf": csrf1, "title": "EvilScheme",
+                         "url": "https://www.carousell.com.my/search/x",
+                         "interval": "5", "enabled": "1", "notify": "1"},
+            headers={"Origin": "https://" + urllib.parse.urlsplit(base).netloc})
+check("cross-scheme Origin rejected 403", r.status == 403 and
       len(db.tables["S"]) == n_before, f"{r.status}")
 r = u1.get("/logout")
 check("GET /logout not allowed (CSRF-safe logout)", r.status == 404, f"{r.status}")

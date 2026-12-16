@@ -127,6 +127,8 @@ services:
     depends_on:
       nocodb:
         condition: service_healthy
+      carousell-monitor:
+        condition: service_started
     extra_hosts:
       - "api.telegram.org:149.154.166.110"
     environment:
@@ -149,6 +151,7 @@ services:
       WEBHOOK_TIMEOUT_SECONDS: ${WEBHOOK_TIMEOUT_SECONDS:-10}
       WEBHOOK_MAX_RETRIES: ${WEBHOOK_MAX_RETRIES:-2}
       WEBHOOK_ALLOW_PRIVATE_IP: ${WEBHOOK_ALLOW_PRIVATE_IP:-false}
+      LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-30}
       TZ: ${TZ:-Asia/Kuala_Lumpur}
     ports:
       - "127.0.0.1:${WEBUI_PORT:-8788}:8080"

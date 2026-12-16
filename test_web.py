@@ -358,6 +358,17 @@ r = badc.get("/auth/login")
 oidc_srv.bad_nonce = False
 check("id_token nonce mismatch rejected 400",
       r.status == 400 and "nonce" in r.body, f"{r.status}")
+# concurrent replay of the same state: exactly one winner
+_wins = []
+_wl = threading.Lock()
+def _race(st):
+    ok = web.consume_oidc_state(st, int(time.time()) + 600)
+    with _wl:
+        _wins.append(bool(ok))
+_ths = [threading.Thread(target=_race, args=("race-state-1",)) for _ in range(12)]
+for _t in _ths: _t.start()
+for _t in _ths: _t.join()
+check("concurrent consume_oidc_state allows exactly one use", sum(_wins) == 1, str(_wins))
 check("expired session rejected",
       web.read_session(web.make_session({"Id": 1, "email": "x@example.com"},
                                         now=time.time() - web.SESSION_TTL_SECONDS - 10)) is None)
@@ -665,6 +676,25 @@ r = admin.get("/logs?q=no-such-thing")
 check("log filter empty state", "暂无通知日志" in r.body)
 r = admin.get("/admin/logs")
 check("alias /admin/logs works for admin", r.status == 200 and "通知日志" in r.body)
+# [6b] pagination: 50 rows/page, filters kept across pages
+for i in range(52):
+    db.tables["LOG"].append({
+        "Id": 96000 + i, "owner_id": row2["Id"], "event_type": "listing.new",
+        "listing_url": f"https://www.carousell.com.my/p/{9000 + i}/",
+        "listing_title": f"PAGE-MARKER-{i:02d}", "watch_id": w2["Id"],
+        "channel_id": 0, "channel_type": "webhook", "channel_label": "webhook:pager",
+        "status": "failed", "http_status": 500, "error_detail": "pager",
+        "sent_at": "2026-12-16 03:00:00"})
+r = admin.get("/logs?status=failed")
+check("logs page 1 shows newest 50, hides oldest",
+      "PAGE-MARKER-51" in r.body and "PAGE-MARKER-00" not in r.body and
+      "page=2" in r.body and "status=failed" in r.body, f"len={len(r.body)}")
+r = admin.get("/logs?status=failed&page=2")
+check("logs page 2 shows oldest and keeps filter",
+      "PAGE-MARKER-00" in r.body and "PAGE-MARKER-51" not in r.body and
+      "status=failed" in r.body and "第 2 页" in r.body, f"len={len(r.body)}")
+r = admin.get("/logs?page=notanint")
+check("bad page param falls back to page 1", r.status == 200 and "PAGE-MARKER-51" in r.body)
 
 print("\n[7] admin view-as: read-only other account, exit, non-admin denied")
 r = admin.post("/admin/view-as", {"csrf": csrf_admin, "account": str(row1["Id"])})

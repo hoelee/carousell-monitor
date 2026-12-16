@@ -11,13 +11,23 @@ layout or the deployment story changes.
 
 `monitor.py` polls Carousell search URLs (`sort_by=3` = recent), extracts listings
 from the server-rendered `<script type="application/json">` Redux state
-(`SearchListing.listingCards`), dedupes by `product_url` (param-less), archives to
-a NocoDB base, and alerts Telegram `"<title>: N new listings"`.
+(`SearchListing.listingCards`), dedupes by `(owner_id, product_url)` (param-less),
+archives to a NocoDB base, and fans each pending listing out to every enabled
+notification channel of the owning account (Telegram using the global bot token,
+and signed webhooks). Every send/skip/failure is logged to `NotificationLogs`.
 
-Silencing: a listing whose `seller_name` is in `IgnoredSellers` is archived but
-never alerted (`skip_notify=true`); likewise a listing whose **title** contains a
-keyword listed for its watch in `IgnoredKeywords` (a real Link column → `Settings`,
-case-insensitive substring).
+`web.py` is the optional stdlib web console: OIDC login (authorization code +
+PKCE), isolated accounts keyed by `Users.Id` (`owner_id`), watches/filters/
+channels CRUD, admin read-only "view as", and admin-only notification logs.
+Watches/per-account settings are owned via `owner_id`; keywords inherit ownership
+through their watch. `ADMIN_EMAIL` is the admin account and receives legacy blank
+`owner_id` rows on bootstrap.
+
+Silencing: a listing whose `seller_name` is in the owner's `IgnoredSellers`, whose
+canonical `product_url` is in the owner's `IgnoredListings`, or whose **title**
+contains a keyword listed for its watch in `IgnoredKeywords` (case-insensitive
+substring) is archived but never alerted (`skip_notify=true` unless the watch has
+`notify=false`). Accounts with no enabled channel are silenced and logged too.
 
 ## Iron rules
 
@@ -43,13 +53,16 @@ case-insensitive substring).
 
 | File | Role |
 |---|---|
-| `monitor.py` | the whole loop (stdlib only) |
+| `monitor.py` | the whole loop (stdlib only): bootstrap/migration, fetch, channels, Telegram/webhook delivery, logs |
+| `web.py` | optional web console (stdlib only): OIDC login, per-account CRUD, admin view-as, admin logs |
 | `healthcheck.py` | Docker HEALTHCHECK probe over `/data/health.json` |
-| `Dockerfile` | python:3.11-alpine, no dependencies |
-| `docker-compose.allinone.yml` | NocoDB + monitor (fresh install) |
-| `docker-compose.yml` | monitor only, existing NocoDB network (production) |
-| `test_pagination.py` | stdlib regression suite — must pass before any commit |
-| `docs/` | long-form guides: QUICKSTART-PORTAINER, TELEGRAM-SETUP, NOCODB-SETUP, ARCHITECTURE, OPERATIONS, TROUBLESHOOTING |
+| `Dockerfile` | python:3.11-alpine, no dependencies; copy monitor.py/web.py/healthcheck.py |
+| `docker-compose.allinone.yml` | NocoDB + monitor (+ optional `webui` profile) for fresh install |
+| `docker-compose.yml` | monitor + `carousell-webui`, existing NocoDB network (production) |
+| `test_pagination.py` | stdlib core regression suite — must pass before any commit |
+| `test_notifications.py` | multi-account channels/webhooks/logs regression suite |
+| `test_web.py` | web console end-to-end tests (OIDC, isolation, admin view-as, CRUD) |
+| `docs/` | long-form guides: QUICKSTART-PORTAINER, TELEGRAM-SETUP, NOCODB-SETUP, ARCHITECTURE, OPERATIONS, WEBUI, TROUBLESHOOTING |
 | `OPS-INTERNAL.md` | gitignored: this deployment's hosts, paths, stack ids (may not exist) |
 
 ## Verified facts (Carousell page shape, 2026-09)
@@ -67,16 +80,19 @@ case-insensitive substring).
 ## Working on the code
 
 - Stdlib only. Do not add dependencies without a very good reason.
-- Run `python test_pagination.py` (exit 0 = pass) and
-  `python -m pyflakes monitor.py` before committing. pyflakes currently reports one
-  cosmetic finding (`_send_photo_multipart` has a dead `parts = []` local) — anything
-  beyond that is yours.
-- New env knobs must be added to `monitor.py`, both compose files, `.env.example`
-  and the tables in `README.md` + `docs/ARCHITECTURE.md` in the same commit.
+- Run `python test_pagination.py`, `python test_notifications.py` and
+  `python test_web.py` (exit 0 = pass) and
+  `python -m pyflakes monitor.py web.py test_*.py` before committing. pyflakes may
+  report one cosmetic historical finding (`_send_photo_multipart` has a dead
+  `parts = []` local) — anything beyond that is yours.
+- New env knobs must be added to `monitor.py` / `web.py` as applicable, both
+  compose files, `.env.example` and the tables in `README.md` +
+  `docs/ARCHITECTURE.md` in the same commit.
 - Tests must execute the real loader functions, not mocks of them, and must be
   mutation-checked (reintroduce the bug, watch the check fail, restore).
-- `monitor.py` is checked out with CRLF on Windows; prefer a Python
-  `read → replace → write(newline='')` over fuzzy patch tools on big blocks.
+- `monitor.py` is LF; prefer a Python `read → replace → write(newline='')` over
+  fuzzy patch tools on big blocks, and keep everything compatible with
+  Python 3.11 (stdlib only).
 - Grepping pitfall: a `NameError`/arity error inside a tick does **not** fail at
   import. The container keeps running and the only symptom is
   `/data/health.json` reporting `ok:false` with a `tick error: …` string.
@@ -97,8 +113,12 @@ way:
 
 1. The **build context is a plain directory** on the host, not a git checkout:
    the running container is built from the files copied next to the compose file.
-   Sync `monitor.py` (and `docker-compose*.yml` / `Dockerfile` when they change)
-   and then rebuild — a stack PUT alone does not run `--build`.
+   Sync `monitor.py` / `web.py` (and `docker-compose*.yml` / `Dockerfile` when
+   they change) and then rebuild — a stack PUT alone does not run `--build`.
+   Production compose now defines two containers (`carousell-monitor` and
+   `carousell-webui`); the web service exits with a clear config error if the
+   OIDC/session/admin env vars are missing. Never deploy
+   `docker-compose.allinone.yml` on a host that already runs NocoDB.
 2. **Compare the live container's environment with the file you are about to
    deploy before rebuilding.** Env drift between the compose file, the stack's
    stored env and the running container is the single most common cause of a

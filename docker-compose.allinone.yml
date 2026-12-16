@@ -99,12 +99,69 @@ services:
       HEALTH_STALE_SECONDS: ${HEALTH_STALE_SECONDS:-600}
       ERROR_ALERT_AFTER: ${ERROR_ALERT_AFTER:-3}
       FAILURE_RATIO_THRESHOLD: ${FAILURE_RATIO_THRESHOLD:-1.0}
+      ADMIN_EMAIL: ${ADMIN_EMAIL}
+      WEBHOOK_TIMEOUT_SECONDS: ${WEBHOOK_TIMEOUT_SECONDS:-10}
+      WEBHOOK_MAX_RETRIES: ${WEBHOOK_MAX_RETRIES:-2}
+      WEBHOOK_ALLOW_PRIVATE_IP: ${WEBHOOK_ALLOW_PRIVATE_IP:-false}
+      LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-30}
       TZ: ${TZ:-Asia/Kuala_Lumpur}
     volumes:
       # /data/health.json — the Docker HEALTHCHECK reads it each tick.
       - carousell-data:/data
     networks:
       - carousell
+
+  # --------------------------------------------------------------------------
+  # carousell-webui — optional web console (OIDC login, per-account watches,
+  # filters, notification channels, admin logs). Enable with:
+  #   docker compose -f docker-compose.allinone.yml --profile webui up -d
+  # Requires OIDC_* + WEBUI_BASE_URL + SESSION_SECRET + ADMIN_EMAIL in .env.
+  # --------------------------------------------------------------------------
+  carousell-webui:
+    profiles: ["webui"]
+    build: .
+    image: carousell-webui:latest
+    container_name: carousell-webui
+    restart: unless-stopped
+    command: ["python", "-u", "/app/web.py"]
+    depends_on:
+      nocodb:
+        condition: service_healthy
+    extra_hosts:
+      - "api.telegram.org:149.154.166.110"
+    environment:
+      NOCODB_URL: http://nocodb:8080
+      NOCODB_TOKEN: ${NOCODB_TOKEN}
+      NOCODB_BASE_ID: ${NOCODB_BASE_ID}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+      ADMIN_EMAIL: ${ADMIN_EMAIL}
+      WEBUI_BASE_URL: ${WEBUI_BASE_URL}
+      SESSION_SECRET: ${SESSION_SECRET}
+      SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-604800}
+      OIDC_ISSUER: ${OIDC_ISSUER}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
+      OIDC_SCOPES: ${OIDC_SCOPES:-openid email profile}
+      WEBUI_HOST: 0.0.0.0
+      WEBUI_PORT: 8080
+      DATA_DIR: /data
+      HEALTH_STALE_SECONDS: ${HEALTH_STALE_SECONDS:-600}
+      WEBHOOK_TIMEOUT_SECONDS: ${WEBHOOK_TIMEOUT_SECONDS:-10}
+      WEBHOOK_MAX_RETRIES: ${WEBHOOK_MAX_RETRIES:-2}
+      WEBHOOK_ALLOW_PRIVATE_IP: ${WEBHOOK_ALLOW_PRIVATE_IP:-false}
+      TZ: ${TZ:-Asia/Kuala_Lumpur}
+    ports:
+      - "127.0.0.1:${WEBUI_PORT:-8788}:8080"
+    volumes:
+      - carousell-data:/data:ro
+    networks:
+      - carousell
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      interval: 60s
+      timeout: 15s
+      start_period: 20s
+      retries: 3
 
 volumes:
   nocodb-data:

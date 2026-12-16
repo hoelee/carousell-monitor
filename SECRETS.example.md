@@ -11,6 +11,13 @@ Copy to `SECRETS.md` (gitignored) or keep the values in your own secret store.
 | `TELEGRAM_BOT_TOKEN` | @BotFather → `/newbot` → token |
 | `TELEGRAM_CHAT_ID` | @userinfobot, or `getUpdates` for a group |
 | `NC_AUTH_JWT_SECRET` | `openssl rand -hex 32` (all-in-one stack only) |
+| `ADMIN_EMAIL` | e-mail claim of the admin OIDC account (web console + legacy-row migration) |
+| `SESSION_SECRET` | `openssl rand -hex 32` (web console cookie signing; rotating it logs everyone out) |
+| `OIDC_ISSUER` | provider issuer URL, e.g. `https://auth.example.com/application/o/carousell-monitor/` |
+| `OIDC_CLIENT_ID` | OIDC application client id |
+| `OIDC_CLIENT_SECRET` | OIDC application client secret (confidential client) |
+| `WEBUI_BASE_URL` | public HTTPS origin of the web console (no trailing slash) |
+| `WEBHOOK_ALLOW_PRIVATE_IP` | `false` by default; set `true` only for trusted LAN webhook targets |
 
 ## Where the values are used
 

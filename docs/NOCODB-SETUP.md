@@ -2,7 +2,7 @@
 
 The monitor stores everything in [NocoDB](https://nocodb.com) — an open-source Airtable alternative. It gives you the archive (with thumbnails), the watch-list UI, and the filter tables, and it is the only interface you need day to day.
 
-The **base** and the **API token** are created by you; the **four tables** are created by the monitor on its first start.
+The **base** and the **API token** are created by you; the **tables** are created by the monitor on its first start (the original four plus the multi-account / channel / log tables).
 
 ---
 
@@ -38,7 +38,7 @@ If your NocoDB is multi-workspace, create the token inside the workspace that ow
 
 ## 3. The tables the monitor creates
 
-Restart the monitor after filling in the token; `Listings`, `Settings`, `IgnoredSellers` and `IgnoredKeywords` appear in the base. Creating them is idempotent — restarting never duplicates a table or a row.
+Restart the monitor after filling in the token; `Listings`, `Settings`, `IgnoredSellers`, `IgnoredKeywords`, `IgnoredListings`, `Users`, `NotificationChannels` and `NotificationLogs` appear in the base. Creating them is idempotent — restarting never duplicates a table or a row. Existing installs get the new columns/tables added on upgrade; `ADMIN_EMAIL` is used to create the admin `Users` row and backfill legacy rows whose `owner_id` is blank.
 
 ### `Settings` — your watch list (you edit this)
 
@@ -79,7 +79,44 @@ One row per seller, column `seller_name` = the Carousell username. Their listing
 | `watch` | link → `Settings` | **pick the search from the dropdown**; keywords only apply to it |
 | `keyword` | text | case-insensitive substring match against the listing **title** |
 
-Both filter tables are reloaded every tick, so edits take effect within a minute without a restart.
+Both filter tables are reloaded every tick, so edits take effect within a minute without a restart. `IgnoredSellers` and `IgnoredListings` carry `owner_id`; `IgnoredKeywords` inherits the owner through its `watch` / `watch_id`.
+
+### `IgnoredListings` — mute a specific product (per account)
+
+| Column | Type | Notes |
+|---|---|---|
+| `owner_id` | Number | owning `Users.Id` (blank = admin on legacy rows) |
+| `product_url` | URL | canonical `https://www.carousell.com.my/p/<id>/` |
+| `title` | SingleLineText | optional note |
+| `reason` | SingleLineText | `manual` from the web UI |
+| `created_at` | DateTime | UTC |
+
+### `Users` — web-console accounts (OIDC)
+
+| Column | Type | Notes |
+|---|---|---|
+| `email` | SingleLineText | lowercase claim; `ADMIN_EMAIL` row is the admin |
+| `oidc_sub` | SingleLineText | provider subject; linked on first login |
+| `name` | SingleLineText | display name |
+| `role` | SingleLineText | `admin` for `ADMIN_EMAIL`, otherwise `user` |
+| `active` | Checkbox | disabled accounts are rejected at OIDC callback |
+| `created_at`, `last_login_at` | DateTime | UTC |
+
+### `NotificationChannels` — per-account delivery targets
+
+| Column | Type | Notes |
+|---|---|---|
+| `owner_id` | Number | owning `Users.Id` |
+| `channel_type` | SingleLineText | `telegram` or `webhook` |
+| `name` | SingleLineText | label shown in the web UI/logs |
+| `enabled` | Checkbox | disabled channels are ignored |
+| `chat_id` | SingleLineText | Telegram chat id (global `TELEGRAM_BOT_TOKEN` is used) |
+| `webhook_url`, `webhook_secret` | SingleLineText | webhook target + HMAC secret; never logged/displayed |
+| `created_at`, `updated_at` | DateTime | UTC |
+
+### `NotificationLogs` — admin-only delivery audit
+
+Written by `monitor.py` (and by the web UI's "send test" button): one row per channel send, assumed-sent, failure or skip (`status` = `sent` / `assumed_sent` / `failed` / `skipped`), with `owner_id`, `event_type`, listing url/title, `watch_id`, `channel_id`, `channel_type`, masked `channel_label`, `http_status`, `error_detail` and `sent_at` (UTC). Rows older than `LOG_RETENTION_DAYS` (default 30) are pruned by the monitor.
 
 ## 4. Getting a good search URL
 

@@ -41,6 +41,9 @@ The container's own health is the other half:
 ```bash
 docker compose -f docker-compose.allinone.yml ps          # State / Health column
 docker inspect --format '{{.State.Health.Status}}' carousell-monitor
+# web console (when enabled; production compose starts it by default)
+curl -fsS http://127.0.0.1:8788/healthz
+docker compose logs --tail 50 carousell-webui
 ```
 
 `unhealthy` = the last tick failed or is older than `HEALTH_STALE_SECONDS` (600 s).
@@ -72,9 +75,9 @@ The alert strings are Chinese in the current code (`monitor.py` → `alert_on_he
 
 | What | Where | How |
 |---|---|---|
-| All listings, settings and filters | volume `nocodb-data` | stop the stack, tar the volume; or use NocoDB's own **Export base** |
+| All listings, settings, filters, accounts, channels and notification logs | volume `nocodb-data` | stop the stack, tar the volume; or use NocoDB's own **Export base** |
 | Health + alert state | volume `carousell-data` | disposable — do not bother |
-| This repo's config | `.env` / the Portainer stack file | keep a copy in your password manager |
+| This repo's config | `.env` / the Portainer stack file | keep a copy in your password manager — includes OIDC client secret and `SESSION_SECRET` |
 
 Nothing else is stateful. NocoDB is the single source of truth.
 
@@ -87,7 +90,7 @@ git pull
 docker compose -f docker-compose.allinone.yml up -d --build
 ```
 
-The rebuild re-creates the container. The schema bootstrap and the seen-set are idempotent, so nothing is duplicated.
+The rebuild re-creates the container. The schema bootstrap and the seen-set are idempotent, so nothing is duplicated. The bootstrap also adds `owner_id`/`watch_id` to existing tables and migrates blank `owner_id` rows to `ADMIN_EMAIL`'s Users row; keep `ADMIN_EMAIL` set when upgrading an existing install.
 
 **NocoDB** — change the image tag in the compose file and:
 
@@ -102,10 +105,12 @@ NocoDB migrates its own database on start. Back up `nocodb-data` first. The moni
 ## Tests
 
 ```bash
-python test_pagination.py     # stdlib only, no network, exit 0 = pass
+python test_pagination.py      # stdlib only, no network, exit 0 = pass
+python test_notifications.py   # multi-account fan-out, webhook signing/SSRF, logs, retention
+python test_web.py             # OIDC login, sessions/CSRF, isolation, admin view-as, CRUD
 ```
 
-Covers the things that have actually broken: NocoDB paging past 1000 rows, the Telegram HTTP verb bug, the failure-ratio threshold maths, and the fetch-gap timing.
+Covers the things that have actually broken: NocoDB paging past 1000 rows, the Telegram HTTP verb bug, the failure-ratio threshold maths, the fetch-gap timing, per-channel idempotency on partial failure, webhook signature verification, and cross-account access attempts. For the web console, also see [WEBUI.md](WEBUI.md).
 
 ## Tuning notes
 

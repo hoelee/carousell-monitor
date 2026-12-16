@@ -17,7 +17,10 @@ unhealthy on any failed extract / rate-limit / crash.
 
 Stdlib only.
 """
+import hashlib
+import hmac
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -27,6 +30,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 # --------------------------------------------------------------------------- #
 # Config (env)
@@ -36,6 +40,10 @@ NOCODB_TOKEN = os.environ.get("NOCODB_TOKEN", "")
 NOCODB_BASE_ID = os.environ.get("NOCODB_BASE_ID", "")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+# Bridge between the legacy single-account data and the OIDC admin account:
+# pre-existing watches/filters/Listings (blank owner_id) are assigned to this
+# admin Users row at bootstrap. Set to the admin's OIDC e-mail (lowercase).
+ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "").strip().lower()
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 TICK_SECONDS = int(os.environ.get("TICK_SECONDS", "60"))
 HEALTH_STALE_SECONDS = int(os.environ.get("HEALTH_STALE_SECONDS", "600"))
@@ -60,6 +68,14 @@ TG_UPLOAD_READ_TIMEOUT = float(os.environ.get("TG_UPLOAD_READ_TIMEOUT", "45"))
 # 拖长 tick。慢写靠账本兜底，下一 tick 自愈，不在原地重试。
 NOCODB_WRITE_TIMEOUT = int(os.environ.get("NOCODB_WRITE_TIMEOUT", "60"))
 NOCODB_READ_TIMEOUT = int(os.environ.get("NOCODB_READ_TIMEOUT", "20"))
+# Webhook notification channels (per-account) and admin notification logs.
+WEBHOOK_TIMEOUT_SECONDS = float(os.environ.get("WEBHOOK_TIMEOUT_SECONDS", "10"))
+WEBHOOK_MAX_RETRIES = int(os.environ.get("WEBHOOK_MAX_RETRIES", "2"))
+WEBHOOK_ALLOW_PRIVATE_IP = os.environ.get(
+    "WEBHOOK_ALLOW_PRIVATE_IP", "").strip().lower() in ("1", "true", "yes", "on")
+LOG_RETENTION_DAYS = int(os.environ.get("LOG_RETENTION_DAYS", "30"))
+# Retryable channel failure backoff so a down webhook doesn't log every tick.
+SEND_RETRY_BACKOFF_SECONDS = 300
 
 # 幂等账本：Telegram 已经发过的商品记在这里，作为 notified 列之外的第二道保险。
 # 只有「发之前就查账本」才能挡住 PATCH 超时导致的下一 tick 重发。
@@ -112,15 +128,19 @@ LISTINGS_COLS = [
     ("first_seen_at", "DateTime"),
     ("notified", "Checkbox"),
     ("skip_notify", "Checkbox"),
+    ("owner_id", "Number"),
+    ("watch_id", "Number"),
 ]
 IGNORED_SELLERS_COLS = [
     ("seller_name", "SingleLineText"),
+    ("owner_id", "Number"),
 ]
 # 忽略关键词（per-watch）：keyword 单行一条；watch=Link 指向 Settings 记录；
 # search_url=Lookup 自动带出被链接 watch 的 Settings.url。
 # 大小写不敏感，命中该 watch 的「标题」即跳过通知（仍归档）。
 IGNORED_KEYWORDS_COLS = [
     ("keyword", "SingleLineText"),
+    ("watch_id", "Number"),
 ]
 SETTINGS_COLS = [
     ("title", "SingleLineText"),
@@ -129,6 +149,48 @@ SETTINGS_COLS = [
     ("notify", "Checkbox"),
     ("check_interval_minutes", "Number"),
     ("last_checked_at", "DateTime"),
+    ("owner_id", "Number"),
+]
+USERS_COLS = [
+    ("email", "SingleLineText"),
+    ("oidc_sub", "SingleLineText"),
+    ("name", "SingleLineText"),
+    ("role", "SingleLineText"),
+    ("active", "Checkbox"),
+    ("created_at", "DateTime"),
+    ("last_login_at", "DateTime"),
+]
+IGNORED_LISTINGS_COLS = [
+    ("owner_id", "Number"),
+    ("product_url", "URL"),
+    ("title", "SingleLineText"),
+    ("reason", "SingleLineText"),
+    ("created_at", "DateTime"),
+]
+NOTIFICATION_CHANNELS_COLS = [
+    ("owner_id", "Number"),
+    ("channel_type", "SingleLineText"),
+    ("name", "SingleLineText"),
+    ("enabled", "Checkbox"),
+    ("chat_id", "SingleLineText"),
+    ("webhook_url", "SingleLineText"),
+    ("webhook_secret", "SingleLineText"),
+    ("created_at", "DateTime"),
+    ("updated_at", "DateTime"),
+]
+NOTIFICATION_LOGS_COLS = [
+    ("owner_id", "Number"),
+    ("event_type", "SingleLineText"),
+    ("listing_url", "SingleLineText"),
+    ("listing_title", "SingleLineText"),
+    ("watch_id", "Number"),
+    ("channel_id", "Number"),
+    ("channel_type", "SingleLineText"),
+    ("channel_label", "SingleLineText"),
+    ("status", "SingleLineText"),
+    ("http_status", "Number"),
+    ("error_detail", "LongText"),
+    ("sent_at", "DateTime"),
 ]
 
 
@@ -185,7 +247,6 @@ def _send_photo_multipart(chat_id, image_bytes, filename, caption):
     """
     boundary = "----carousellmonitor" + str(int(time.time() * 1000)) + "boundary"
     CRLF = b"\r\n"
-    parts = []
 
     def field(name, value):
         p = ("--" + boundary).encode("utf-8") + CRLF
@@ -380,7 +441,7 @@ def _ensure_table(title, cols):
     # /columns returns the *table* object, not the column id.
     existing = _columns_by_title()
     for (ctitle, uidt) in cols:
-        if uidt != "SingleSelect" or ctitle not in existing:
+        if uidt != "SingleSelect" or ctitle != "condition" or ctitle not in existing:
             continue
         col = existing[ctitle]
         opts = col.get("colOptions", {}).get("options") or []
@@ -397,14 +458,179 @@ def _ensure_table(title, cols):
     return tid
 
 
+def _find_table_id(title):
+    st, tables = nc("GET", f"/api/v2/meta/bases/{NOCODB_BASE_ID}/tables")
+    if st != 200:
+        raise RuntimeError(f"list tables failed: {tables}")
+    for t in tables.get("list", []):
+        if t.get("title") == title:
+            return t["id"]
+    return None
+
+
+def ensure_admin_user(users_tid, admin_email=None):
+    """Return the admin Users row, seeding it from ADMIN_EMAIL when missing.
+
+    ADMIN_EMAIL bridges legacy single-tenant rows (blank owner_id) to the
+    OIDC admin account. Idempotent; used by monitor bootstrap and web login.
+    """
+    email = (admin_email if admin_email is not None else ADMIN_EMAIL).strip().lower()
+    if not email:
+        return None
+    st, rows = nc_list_all(users_tid)
+    if st != 200:
+        raise RuntimeError(f"load Users failed: HTTP {st}")
+    for r in rows:
+        if (r.get("email") or "").strip().lower() == email:
+            patch = {}
+            if (r.get("role") or "") != "admin":
+                patch["role"] = "admin"
+            if not r.get("active"):
+                patch["active"] = True
+            if patch:
+                st2, out = nc("PATCH", f"/api/v2/tables/{users_tid}/records",
+                              [{"Id": r["Id"], **patch}])
+                if st2 != 200:
+                    raise RuntimeError(f"update admin user failed: {out}")
+                r = {**r, **patch}
+            return r
+    now = iso_now()
+    row = {"email": email, "oidc_sub": "", "name": "Admin", "role": "admin",
+           "active": True, "created_at": now}
+    st, out = nc("POST", f"/api/v2/tables/{users_tid}/records", [row])
+    if st != 200:
+        raise RuntimeError(f"create admin user failed: {out}")
+    # Re-read for the authoritative Id (independent of POST response shape).
+    st, rows = nc_list_all(users_tid)
+    if st != 200:
+        raise RuntimeError(f"reload Users failed: HTTP {st}")
+    for r in rows:
+        if (r.get("email") or "").strip().lower() == email:
+            return r
+    raise RuntimeError("admin user missing after create")
+
+
+def _backfill_blank(tid, field, value):
+    """PATCH rows whose `field` is blank/0 to `value`. Returns rows changed."""
+    st, rows = nc_list_all(tid, fields=f"Id,{field}")
+    if st != 200:
+        raise RuntimeError(f"backfill read {field} failed: HTTP {st}")
+    patch_rows = [{"Id": r["Id"], field: value} for r in rows
+                  if r.get(field) in (None, "", 0, "0")]
+    if not patch_rows:
+        return 0
+    for i in range(0, len(patch_rows), 100):
+        chunk = patch_rows[i:i + 100]
+        st, out = nc("PATCH", f"/api/v2/tables/{tid}/records", chunk)
+        if st != 200:
+            raise RuntimeError(f"backfill {field} failed: {out}")
+    return len(patch_rows)
+
+
+def _backfill_keyword_watch_ids(kw_tid, kw_fk_col):
+    """Copy legacy watch link ids into the explicit watch_id Number column."""
+    if not kw_tid:
+        return 0
+    st, rows = nc_list_all(kw_tid)
+    if st != 200:
+        raise RuntimeError(f"backfill keywords read failed: HTTP {st}")
+    patch_rows = []
+    for r in rows:
+        if r.get("watch_id") not in (None, "", 0, "0"):
+            continue
+        sid = r.get(kw_fk_col) if kw_fk_col else None
+        if sid is None:
+            watch = r.get("watch") or {}
+            if isinstance(watch, list):
+                watch = watch[0] if watch else {}
+            sid = watch.get("Id") if isinstance(watch, dict) else None
+        if sid is not None:
+            patch_rows.append({"Id": r["Id"], "watch_id": sid})
+    if not patch_rows:
+        return 0
+    for i in range(0, len(patch_rows), 100):
+        chunk = patch_rows[i:i + 100]
+        st, out = nc("PATCH", f"/api/v2/tables/{kw_tid}/records", chunk)
+        if st != 200:
+            raise RuntimeError(f"backfill keyword watch_id failed: {out}")
+    return len(patch_rows)
+
+
+def migrate_legacy_owner(schema):
+    """Create/seed the admin Users row and assign legacy rows to it."""
+    admin = ensure_admin_user(schema["users"])
+    if not admin:
+        return None
+    admin_id = admin["Id"]
+    for key in ("settings", "ignored_sellers", "ignored_listings"):
+        tid = schema.get(key)
+        if not tid:
+            continue
+        try:
+            n = _backfill_blank(tid, "owner_id", admin_id)
+            if n:
+                sys.stderr.write(f"migrated legacy {key} rows -> owner_id={admin_id} ({n})\n")
+        except Exception as e:
+            sys.stderr.write(f"migration warning ({key}): {e}\n")
+    return admin_id
+
+
+def seed_legacy_telegram_channel(schema, channels_existed):
+    """On the first upgrade create a Telegram channel for the legacy env chat id.
+
+    Only runs when the NotificationChannels table is newly created, so deleting
+    the channel later does not resurrect it on restart.
+    """
+    if channels_existed or not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return
+    now = iso_now()
+    row = {"owner_id": schema.get("admin_id") or 0, "channel_type": "telegram",
+           "name": "Telegram (默认)", "enabled": True,
+           "chat_id": str(TELEGRAM_CHAT_ID), "webhook_url": "",
+           "webhook_secret": "", "created_at": now, "updated_at": now}
+    try:
+        st, out = nc("POST", f"/api/v2/tables/{schema['channels']}/records", [row])
+        if st != 200:
+            sys.stderr.write(f"seed telegram channel failed: {out}\n")
+        else:
+            sys.stderr.write("seeded legacy Telegram channel for admin\n")
+    except Exception as e:
+        sys.stderr.write(f"seed telegram channel failed: {e}\n")
+
+
 def bootstrap():
     listings_tid = _ensure_table("Listings", LISTINGS_COLS)
     settings_tid = _ensure_table("Settings", SETTINGS_COLS)
     ignored_sellers_tid = _ensure_table("IgnoredSellers", IGNORED_SELLERS_COLS)
     ignored_keywords_tid = _ensure_table("IgnoredKeywords", IGNORED_KEYWORDS_COLS)
     kw_fk_col = _ensure_keyword_watch_link(ignored_keywords_tid, settings_tid)
-    return (listings_tid, settings_tid, ignored_sellers_tid,
-            ignored_keywords_tid, kw_fk_col)
+    channels_existed = _find_table_id("NotificationChannels") is not None
+    users_tid = _ensure_table("Users", USERS_COLS)
+    ignored_listings_tid = _ensure_table("IgnoredListings", IGNORED_LISTINGS_COLS)
+    channels_tid = _ensure_table("NotificationChannels", NOTIFICATION_CHANNELS_COLS)
+    logs_tid = _ensure_table("NotificationLogs", NOTIFICATION_LOGS_COLS)
+    schema = {
+        "listings": listings_tid,
+        "settings": settings_tid,
+        "ignored_sellers": ignored_sellers_tid,
+        "ignored_keywords": ignored_keywords_tid,
+        "kw_fk_col": kw_fk_col,
+        "users": users_tid,
+        "ignored_listings": ignored_listings_tid,
+        "channels": channels_tid,
+        "logs": logs_tid,
+        "admin_id": 0,
+    }
+    try:
+        n = _backfill_keyword_watch_ids(ignored_keywords_tid, kw_fk_col)
+        if n:
+            sys.stderr.write(f"migrated legacy keywords -> watch_id ({n})\n")
+    except Exception as e:
+        sys.stderr.write(f"migration warning (keywords): {e}\n")
+    admin_id = migrate_legacy_owner(schema)
+    schema["admin_id"] = admin_id or 0
+    seed_legacy_telegram_channel(schema, channels_existed)
+    return schema
 
 def _ensure_keyword_watch_link(kw_tid, settings_tid):
     """IgnoredKeywords.watch: LinkToAnotherRecord (bt) -> Settings。
@@ -569,75 +795,129 @@ def iso_from_epoch(epoch):
 # --------------------------------------------------------------------------- #
 # NocoDB row IO
 # --------------------------------------------------------------------------- #
-def load_seen(listings_tid):
+def _owner_or_admin(value, admin_id):
+    """Normalise a NocoDB Number owner_id; blank/0 means the legacy admin."""
+    try:
+        if value not in (None, "", 0, "0"):
+            return int(value)
+    except (TypeError, ValueError):
+        pass
+    return int(admin_id or 0)
+
+
+def find_keyword_watch_fk(kw_tid):
+    """Read-only lookup of the physical FK column backing IgnoredKeywords.watch."""
+    st, m = nc("GET", f"/api/v2/meta/tables/{kw_tid}")
+    if st != 200:
+        return None
+    for c in m.get("columns", []):
+        if c.get("uidt") == "ForeignKey" and c.get("title") != "Id":
+            return c.get("title")
+    return None
+
+
+def load_seen(listings_tid, admin_id=0):
+    """Return {(owner_id, normalized_product_url)} across all accounts.
+
+    Dedupe is per-account: two accounts watching the same search URL may each
+    archive (and be notified about) the same product independently.
+    """
     seen = set()
-    st, rows = nc_list_all(listings_tid, fields="product_url")
+    st, rows = nc_list_all(listings_tid, fields="product_url,owner_id")
     if st != 200:
         raise RuntimeError(f"load seen failed: HTTP {st}")
     for r in rows:
-        if r.get("product_url"):
-            seen.add(r["product_url"])
+        url = r.get("product_url")
+        if url:
+            owner = _owner_or_admin(r.get("owner_id"), admin_id)
+            seen.add((owner, normalize_product_url(url)))
     return seen
 
 
-def load_ignored_sellers(ignored_sellers_tid):
-    """从 IgnoredSellers 表读取被忽略的 seller_name 集合。"""
-    ignored = set()
-    st, rows = nc_list_all(ignored_sellers_tid, fields="seller_name")
+def load_ignored_sellers(ignored_sellers_tid, admin_id=0):
+    """Return {owner_id: {seller_name}} from IgnoredSellers (per-account)."""
+    ignored = {}
+    st, rows = nc_list_all(ignored_sellers_tid,
+                           fields="seller_name,owner_id")
     if st != 200:
         raise RuntimeError(f"load ignored sellers failed: HTTP {st}")
     for r in rows:
         name = (r.get("seller_name") or "").strip()
         if name:
-            ignored.add(name)
+            owner = _owner_or_admin(r.get("owner_id"), admin_id)
+            ignored.setdefault(owner, set()).add(name)
     return ignored
 
 
-def load_ignored_keywords(ignored_keywords_tid, settings_tid, kw_fk_col=None):
-    """从 IgnoredKeywords 表读取忽略关键词，返回 {search_url: {小写关键词}}。
+def load_ignored_listings(ignored_listings_tid, admin_id=0):
+    """Return {owner_id: {normalized_product_url}} from IgnoredListings."""
+    ignored = {}
+    if not ignored_listings_tid:
+        return ignored
+    st, rows = nc_list_all(ignored_listings_tid,
+                           fields="product_url,owner_id")
+    if st != 200:
+        raise RuntimeError(f"load ignored listings failed: HTTP {st}")
+    for r in rows:
+        url = normalize_product_url(r.get("product_url") or "")
+        if url:
+            owner = _owner_or_admin(r.get("owner_id"), admin_id)
+            ignored.setdefault(owner, set()).add(url)
+    return ignored
 
-    关键词按 watch 分组：watch 是 Link 列（指向 Settings 记录）。这里优先读
-    物理外键列 kw_fk_col（如 nc_xxx___Settings_id，records API 返回纯数字），
-    该列由 bootstrap 从表 meta 解析出来；拿不到时退回 watch 列对象。
-    得到 watch 的 Settings 行 Id 后，一次拉 Settings 表把 Id -> url 建索引。
-    匹配时大小写不敏感。
+
+def load_channels(channels_tid, admin_id=0):
+    """Return {owner_id: [enabled channel rows]} from NotificationChannels."""
+    by_owner = {}
+    if not channels_tid:
+        return by_owner
+    st, rows = nc_list_all(channels_tid)
+    if st != 200:
+        raise RuntimeError(f"load channels failed: HTTP {st}")
+    for r in rows:
+        if not r.get("enabled"):
+            continue
+        ctype = (r.get("channel_type") or "").strip().lower()
+        if ctype == "telegram":
+            if not str(r.get("chat_id") or "").strip():
+                continue
+        elif ctype == "webhook":
+            if not str(r.get("webhook_url") or "").strip():
+                continue
+        else:
+            continue
+        owner = _owner_or_admin(r.get("owner_id"), admin_id)
+        by_owner.setdefault(owner, []).append(r)
+    return by_owner
+
+
+def load_ignored_keywords(ignored_keywords_tid, settings_tid=None, kw_fk_col=None):
+    """Return {str(watch_id): {lowercase keyword}} from IgnoredKeywords.
+
+    Keywords belong to a watch (Settings row Id). New rows carry the explicit
+    watch_id Number column; legacy rows fall back to the physical FK column
+    found in table meta, then to the watch Link column object.
+    Case-insensitive substring match against the listing title.
     """
     ignored = {}
     st, rows = nc_list_all(ignored_keywords_tid)
     if st != 200:
         raise RuntimeError(f"load ignored keywords failed: HTTP {st}")
-
-    # 先收集 watch 链接的 Settings 行 Id -> 关键词集合
-    by_watch_id = {}  # settings row Id -> set(keywords lower)
     for r in rows:
         kw = (r.get("keyword") or "").strip().lower()
         if not kw:
             continue
-        sid = r.get(kw_fk_col) if kw_fk_col else None
-        if sid is None:
-            # 兜底：从 watch Link 列对象（或数组）里取 Id
+        sid = r.get("watch_id")
+        if sid in (None, "", 0, "0"):
+            sid = r.get(kw_fk_col) if kw_fk_col else None
+        if sid in (None, "", 0, "0"):
             watch = r.get("watch") or {}
             if isinstance(watch, list):
                 watch = watch[0] if watch else {}
             sid = watch.get("Id") if isinstance(watch, dict) else None
-        if sid is None:
+        if sid in (None, "", 0, "0"):
             continue
-        by_watch_id.setdefault(sid, set()).add(kw)
-
-    if not by_watch_id:
-        return ignored
-
-    # 一次拉 Settings，把 Id -> url 解析出来
-    st, srows = nc_list_all(settings_tid, fields="Id,url")
-    if st != 200:
-        raise RuntimeError(f"load settings for keywords failed: HTTP {st}")
-    url_by_id = {r.get("Id"): (r.get("url") or "").strip()
-                 for r in srows}
-
-    for sid, kws in by_watch_id.items():
-        url = url_by_id.get(sid)
-        if url:
-            ignored[url] = kws
+        ignored.setdefault(str(sid), set()).add(kw)
     return ignored
 
 def title_matches_keyword(title, ignored_keywords):
@@ -688,7 +968,9 @@ def update_checked(settings_tid, watch_ids):
     return True
 
 
-def build_row(l, watch, notified=False):
+def build_row(l, watch, notified=False, owner_id=None):
+    if owner_id is None:
+        owner_id = watch.get("owner_id")
     row = {
         "product_url": PRODUCT_URL_TMPL.format(listing_id=l["listing_id"]),
         "title": l["title"],
@@ -703,6 +985,8 @@ def build_row(l, watch, notified=False):
         "first_seen_at": iso_now(),
         "notified": notified,
         "skip_notify": False,
+        "owner_id": int(owner_id) if owner_id not in (None, "") else None,
+        "watch_id": watch.get("Id"),
     }
     price = parse_price(l["price"])
     if price is not None:
@@ -761,6 +1045,42 @@ def ledger_keys(rec):
     if clean:
         keys.append(f"url:{clean}")
     return keys
+
+
+def channel_ledger_keys(rec, channel_id, owner_id):
+    """Per-channel idempotency keys: one listing may fan out to N channels."""
+    keys = []
+    rid = rec.get("Id")
+    if rid is not None:
+        keys.append(f"ch:{channel_id}:id:{rid}")
+    clean = normalize_product_url(rec.get("product_url") or "")
+    if clean:
+        keys.append(f"ch:{channel_id}:url:{owner_id}:{clean}")
+    return keys
+
+
+def channel_fail_key(rec, channel_id, owner_id):
+    rid = rec.get("Id")
+    return f"fail:ch:{channel_id}:owner:{owner_id}:id:{rid}"
+
+
+def channel_perm_fail_key(rec, channel_id, owner_id):
+    rid = rec.get("Id")
+    return f"permfail:ch:{channel_id}:owner:{owner_id}:id:{rid}"
+
+
+def is_channel_delivered(ledger, rec, channel, owner_id, admin_id):
+    """True if this channel already got this listing (or a legacy TG send did)."""
+    keys = channel_ledger_keys(rec, channel.get("Id"), owner_id)
+    if any(k in ledger for k in keys):
+        return True
+    # Pre-channel ledger keys only apply to the legacy admin Telegram channel.
+    legacy_tg = (owner_id == int(admin_id or 0)
+                 and (channel.get("channel_type") or "").strip().lower() == "telegram"
+                 and str(channel.get("chat_id") or "").strip() == str(TELEGRAM_CHAT_ID).strip())
+    if legacy_tg:
+        return any(k in ledger for k in ledger_keys(rec))
+    return False
 
 
 def load_ledger():
@@ -829,12 +1149,7 @@ def save_ledger(ledger, protected=None, durable=False):
         sys.stderr.write(f"ledger save failed (durable={durable}): {e}\n")
 
 
-def send_listing_from_record(rec):
-    """发一条商品通知。
-
-    返回 True = 已投递或疑已投递（**必须**入账本，不能再发）；
-    返回 False = 确定一个字都没发出去（可以下一 tick 重试）。
-    """
+def build_listing_caption(rec):
     title = rec.get("title") or "(no title)"
     price = rec.get("price") or ""
     condition = rec.get("condition") or ""
@@ -849,27 +1164,285 @@ def send_listing_from_record(rec):
         caption_lines.append(f"👤 {seller}")
     if product_url:
         caption_lines.append(product_url)
-    caption = "\n".join(caption_lines)
-    thumb = rec.get("image_url") or ""
+    return "\n".join(caption_lines)
 
+
+def _map_tg_state(state, detail):
+    """Map _tg_call state to (status, http_status, detail) used by the log."""
+    if state == TG_SENT:
+        return "sent", 200, ""
+    if state == TG_ASSUME_SENT:
+        return "assumed_sent", 200, str(detail or "")[:300]
+    m = re.match(r"HTTP (\d{3})", str(detail or ""))
+    code = int(m.group(1)) if m else None
+    if code is not None and 400 <= code < 500 and code not in (408, 429):
+        return "failed_permanent", code, str(detail or "")[:300]
+    return "failed", code, str(detail or "")[:300]
+
+
+def send_telegram_listing_to(chat_id, rec):
+    """Send a listing card to one Telegram chat. Returns (status, code, detail)."""
+    chat_id = str(chat_id or "").strip()
+    if not chat_id:
+        return "failed_permanent", None, "chat_id 为空"
+    caption = build_listing_caption(rec)
+    thumb = rec.get("image_url") or ""
     if thumb:
-        # 方案1：本地下载图后 multipart 上传。下载失败 = 确定没发，可安全降级。
         img_bytes = _download_image(thumb)
         if img_bytes:
-            state, detail = _send_photo_multipart(
-                TELEGRAM_CHAT_ID, img_bytes, "listing.jpg", caption)
+            state, detail = _send_photo_multipart(chat_id, img_bytes,
+                                                  "listing.jpg", caption)
             if state != TG_UNSENT:
-                return True            # SENT / ASSUME_SENT 都不许再发
+                return _map_tg_state(state, detail)
             sys.stderr.write(f"multipart sendPhoto not sent ({detail}); fallback to URL\n")
-        # 方案2：让 Telegram 自己下载 URL —— 仅在 multipart 确定未发出时才会到这里
         state, detail = _tg_call("sendPhoto", json.dumps(
-            {"chat_id": TELEGRAM_CHAT_ID, "photo": thumb, "caption": caption}
+            {"chat_id": chat_id, "photo": thumb, "caption": caption}
         ).encode("utf-8"), "application/json")
         if state != TG_UNSENT:
-            return True
+            return _map_tg_state(state, detail)
         sys.stderr.write(f"sendPhoto(url) not sent ({detail}); fallback to text\n")
-    # 方案3：纯文本兜底
-    return _tg_send("sendMessage", {"text": caption})
+    state, detail = _tg_call("sendMessage", json.dumps(
+        {"chat_id": chat_id, "text": caption}).encode("utf-8"), "application/json")
+    return _map_tg_state(state, detail)
+
+
+def send_listing_from_record(rec):
+    """Backwards-compatible wrapper: send to the legacy env chat id."""
+    status, _, _ = send_telegram_listing_to(TELEGRAM_CHAT_ID, rec)
+    return status in ("sent", "assumed_sent")
+
+
+def mask_chat_id(chat_id):
+    s = str(chat_id or "").strip()
+    if len(s) <= 4:
+        return "***"
+    return "***" + s[-4:]
+
+
+def mask_webhook_url(url):
+    try:
+        p = urllib.parse.urlsplit(str(url or "").strip())
+        if not p.scheme or not p.hostname:
+            return "invalid"
+        host = p.hostname
+        if p.port:
+            host += f":{p.port}"
+        return f"{p.scheme}://{host}"
+    except Exception:
+        return "invalid"
+
+
+def channel_label(channel):
+    if not channel:
+        return ""
+    ctype = (channel.get("channel_type") or "").strip().lower()
+    if ctype == "telegram":
+        return "telegram:" + mask_chat_id(channel.get("chat_id"))
+    if ctype == "webhook":
+        return "webhook:" + mask_webhook_url(channel.get("webhook_url"))
+    return ctype or "?"
+
+
+def validate_webhook_url(url, allow_private=None):
+    """SSRF guard for user-supplied webhook URLs. Returns (ok, reason)."""
+    if allow_private is None:
+        allow_private = WEBHOOK_ALLOW_PRIVATE_IP
+    if not isinstance(url, str) or not url.strip():
+        return False, "URL 不能为空"
+    try:
+        p = urllib.parse.urlsplit(url.strip())
+    except Exception:
+        return False, "URL 无效"
+    if p.scheme not in ("http", "https"):
+        return False, "只允许 http/https URL"
+    if not p.hostname:
+        return False, "URL 缺少主机名"
+    if p.username or p.password:
+        return False, "URL 不能包含用户名或密码"
+    if p.scheme == "http" and not allow_private:
+        return False, "默认只允许 https://（如需 http 请设置 WEBHOOK_ALLOW_PRIVATE_IP=true）"
+    try:
+        port = p.port or (443 if p.scheme == "https" else 80)
+    except ValueError:
+        return False, "端口无效"
+    try:
+        infos = socket.getaddrinfo(p.hostname, port, type=socket.SOCK_STREAM)
+    except Exception:
+        return False, "域名无法解析"
+    if not infos:
+        return False, "域名无法解析"
+    if not allow_private:
+        for info in infos:
+            try:
+                ip = ipaddress.ip_address(str(info[4][0]).split("%")[0])
+            except ValueError:
+                continue
+            if (ip.is_private or ip.is_loopback or ip.is_link_local
+                    or ip.is_multicast or ip.is_reserved or ip.is_unspecified):
+                return False, "URL 指向内网或保留地址，已拒绝"
+    return True, ""
+
+
+def webhook_signature(secret, timestamp, raw_body):
+    """HMAC-SHA256 over f"{timestamp}." + raw_body (hex, sha256= prefixed)."""
+    msg = str(timestamp).encode("utf-8") + b"." + raw_body
+    return "sha256=" + hmac.new(str(secret).encode("utf-8"), msg,
+                                hashlib.sha256).hexdigest()
+
+
+def _webhook_post_once(url, body, headers, connect_timeout, read_timeout):
+    """One POST. Returns (kind, status, detail).
+
+    kind = connect_failed (safe to retry) | ambiguous (MAYBE delivered) |
+           response (status is authoritative).
+    """
+    p = urllib.parse.urlsplit(url)
+    port = p.port or (443 if p.scheme == "https" else 80)
+    path = p.path or "/"
+    if p.query:
+        path += "?" + p.query
+    cls = http.client.HTTPSConnection if p.scheme == "https" else http.client.HTTPConnection
+    conn = cls(p.hostname, port, timeout=connect_timeout)
+    try:
+        conn.connect()
+    except Exception as e:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return "connect_failed", None, f"{type(e).__name__}: {e}"
+    try:
+        conn.sock.settimeout(read_timeout)
+        conn.request("POST", path, body=body, headers=headers)
+        resp = conn.getresponse()
+        status = resp.status
+        try:
+            resp.read(512)
+        except Exception:
+            pass
+        return "response", status, ""
+    except Exception as e:
+        return "ambiguous", None, f"{type(e).__name__}: {e}"
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def send_webhook(url, secret, event, body_bytes, delivery_id):
+    """POST a signed webhook. Returns (status, http_status, detail)."""
+    ok, reason = validate_webhook_url(url)
+    if not ok:
+        return "failed_permanent", None, reason
+    ts = str(int(time.time()))
+    headers = {
+        "User-Agent": UA,
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Length": str(len(body_bytes)),
+        "X-Carousell-Event": str(event),
+        "X-Carousell-Delivery": str(delivery_id),
+        "X-Carousell-Timestamp": ts,
+    }
+    if secret:
+        headers["X-Carousell-Signature"] = webhook_signature(secret, ts, body_bytes)
+    connect_timeout = min(5.0, WEBHOOK_TIMEOUT_SECONDS)
+    last_status, last_detail = None, ""
+    for attempt in range(WEBHOOK_MAX_RETRIES + 1):
+        kind, status, detail = _webhook_post_once(
+            url.strip(), body_bytes, headers, connect_timeout, WEBHOOK_TIMEOUT_SECONDS)
+        if kind == "ambiguous":
+            sys.stderr.write(f"webhook ambiguous after connect (ASSUME_SENT): {detail}\n")
+            return "assumed_sent", None, detail[:300]
+        if kind == "connect_failed":
+            last_status, last_detail = None, detail[:300]
+            if attempt < WEBHOOK_MAX_RETRIES:
+                time.sleep(min(5.0, 0.5 * (attempt + 1)))
+                continue
+            return "failed", None, last_detail
+        # got an HTTP response
+        if 200 <= status < 300:
+            return "sent", status, ""
+        if status in (408, 429) or status >= 500:
+            last_status, last_detail = status, f"HTTP {status}"
+            if attempt < WEBHOOK_MAX_RETRIES:
+                time.sleep(min(5.0, 0.5 * (attempt + 1)))
+                continue
+            return "failed", status, last_detail
+        return "failed_permanent", status, f"HTTP {status}"
+    return "failed", last_status, last_detail
+
+
+def build_webhook_payload(rec, delivery_id, event="listing.new"):
+    price = rec.get("price")
+    try:
+        if price not in (None, ""):
+            price = float(price)
+            if price.is_integer():
+                price = int(price)
+    except (TypeError, ValueError):
+        pass
+    return {
+        "event": event,
+        "timestamp": iso_now(),
+        "delivery_id": delivery_id,
+        "watch": {
+            "id": rec.get("watch_id"),
+            "title": rec.get("search_title") or "",
+            "url": rec.get("search_url") or "",
+        },
+        "listing": {
+            "product_url": rec.get("product_url") or "",
+            "title": rec.get("title") or "",
+            "price": price,
+            "condition": rec.get("condition") or "",
+            "seller_name": rec.get("seller_name") or "",
+            "seller_url": rec.get("seller_url") or "",
+            "image_url": rec.get("image_url") or "",
+            "listed_at": rec.get("listed_at") or "",
+            "first_seen_at": rec.get("first_seen_at") or "",
+        },
+    }
+
+
+def dispatch_channel(channel, rec):
+    """Send one listing via one channel row. Returns (status, code, detail)."""
+    ctype = (channel.get("channel_type") or "").strip().lower()
+    if ctype == "telegram":
+        return send_telegram_listing_to(channel.get("chat_id"), rec)
+    if ctype == "webhook":
+        url = (channel.get("webhook_url") or "").strip()
+        secret = channel.get("webhook_secret") or ""
+        delivery_id = str(uuid.uuid4())
+        payload = build_webhook_payload(rec, delivery_id, "listing.new")
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return send_webhook(url, secret, "listing.new", body, delivery_id)
+    return "failed_permanent", None, f"未知渠道类型: {ctype}"
+
+
+def send_channel_test(channel):
+    """Send a test notification for a channel row (used by the web UI)."""
+    ctype = (channel.get("channel_type") or "").strip().lower()
+    if ctype == "telegram":
+        chat_id = str(channel.get("chat_id") or "").strip()
+        if not chat_id:
+            return "failed_permanent", None, "chat_id 为空"
+        state, detail = _tg_call("sendMessage", json.dumps({
+            "chat_id": chat_id,
+            "text": "✅ carousell-monitor 测试通知：渠道配置正常",
+        }).encode("utf-8"), "application/json")
+        return _map_tg_state(state, detail)
+    if ctype == "webhook":
+        url = (channel.get("webhook_url") or "").strip()
+        delivery_id = str(uuid.uuid4())
+        payload = {"event": "channel.test", "timestamp": iso_now(),
+                   "delivery_id": delivery_id,
+                   "message": "carousell-monitor 测试通知：渠道配置正常"}
+        body = json.dumps(payload, ensure_ascii=False,
+                          separators=(",", ":")).encode("utf-8")
+        return send_webhook(url, channel.get("webhook_secret") or "",
+                            "channel.test", body, delivery_id)
+    return "failed_permanent", None, f"未知渠道类型: {ctype}"
 
 
 def patch_listings(listings_tid, rows):
@@ -892,35 +1465,161 @@ def mark_notified(listings_tid, rec_ids):
     patch_listings(listings_tid, [{"Id": rid, "notified": True} for rid in rec_ids])
 
 
-def send_pending_notifications(listings_tid, settings_tid, ignored_sellers_tid,
-                               ignored_keywords_tid, kw_fk_col):
-    """tick 末尾统一发通知，返回本轮统计。
+def _log_row(owner_id, rec, channel, status, http_status=None,
+             error_detail="", event_type="listing.new", label=None):
+    row = {
+        "owner_id": owner_id,
+        "event_type": event_type,
+        "listing_url": (rec.get("product_url") or "")[:500],
+        "listing_title": (rec.get("title") or "")[:255],
+        "channel_type": (channel.get("channel_type") or "") if channel else "",
+        "channel_label": (label if label is not None
+                          else channel_label(channel)),
+        "status": status,
+        "error_detail": (error_detail or "")[:500],
+        "sent_at": iso_now(),
+    }
+    if rec.get("watch_id") not in (None, ""):
+        row["watch_id"] = rec.get("watch_id")
+    if channel and channel.get("Id") not in (None, ""):
+        row["channel_id"] = channel.get("Id")
+    if http_status is not None:
+        try:
+            row["http_status"] = int(http_status)
+        except (TypeError, ValueError):
+            pass
+    return row
 
-    三重防重（2026-11 事故后加固）：
-      1. 账本命中 → 已经发过（上轮 Telegram 成功但 PATCH 超时没写回）→ 只补写
-         notified=true，绝不再发；
-      2. 发送返回 True（含 ASSUME_SENT）就立刻入账本并快照落盘，PATCH 好不好
-         都不影响下一轮判断；
-      3. 单 tick 最多发 MAX_SEND_PER_TICK 条，剩下的留到下一 tick（防 TG 429 与
-         tick 超时被 HEALTHCHECK 杀掉）。
-    所有标记攒成一次批量 PATCH，避免 N 条通知产生 N 次慢盘写事务。
+
+def insert_notification_logs(logs_tid, rows):
+    """Best-effort batched insert into NotificationLogs; never raises."""
+    if not logs_tid or not rows:
+        return True
+    try:
+        for i in range(0, len(rows), 50):
+            chunk = rows[i:i + 50]
+            st, out = nc("POST", f"/api/v2/tables/{logs_tid}/records", chunk)
+            if st != 200:
+                sys.stderr.write(f"notification log insert HTTP {st}: {str(out)[:200]}\n")
+                return False
+    except Exception as e:
+        sys.stderr.write(f"notification log insert failed: {e}\n")
+        return False
+    return True
+
+
+def delete_records(tid, ids):
+    """Delete records via NocoDB v2 bulk endpoint; fallback to per-record path."""
+    if not ids:
+        return True
+    try:
+        st, out = nc("DELETE", f"/api/v2/tables/{tid}/records",
+                     [{"Id": i} for i in ids])
+        if st in (200, 204):
+            return True
+        if st >= 500:
+            sys.stderr.write(f"delete_records HTTP {st}: {str(out)[:200]}\n")
+            return False
+    except Exception as e:
+        sys.stderr.write(f"delete_records bulk failed: {e}\n")
+    # Fallback for NocoDB variants that expect /records/{id}
+    ok = True
+    for rid in ids:
+        try:
+            st, out = nc("DELETE", f"/api/v2/tables/{tid}/records/{rid}")
+            if st not in (200, 204):
+                sys.stderr.write(f"delete record {rid} HTTP {st}\n")
+                ok = False
+        except Exception as e:
+            sys.stderr.write(f"delete record {rid} failed: {e}\n")
+            ok = False
+    return ok
+
+
+def cleanup_old_logs(logs_tid, retention_days=None):
+    """Delete NotificationLogs older than LOG_RETENTION_DAYS (best effort)."""
+    days = LOG_RETENTION_DAYS if retention_days is None else retention_days
+    if not logs_tid or days <= 0:
+        return 0
+    cutoff = time.strftime("%Y-%m-%d %H:%M:%S",
+                           time.gmtime(time.time() - days * 86400))
+    try:
+        st, rows = nc_list_all(logs_tid, fields="Id,sent_at")
+    except Exception as e:
+        sys.stderr.write(f"log cleanup read failed: {e}\n")
+        return 0
+    if st != 200:
+        sys.stderr.write(f"log cleanup read HTTP {st}\n")
+        return 0
+    old_ids = [r.get("Id") for r in rows
+               if r.get("Id") is not None
+               and str(r.get("sent_at") or "")[:19] < cutoff
+               and r.get("sent_at")]
+    if not old_ids:
+        return 0
+    deleted = 0
+    for i in range(0, len(old_ids), 100):
+        chunk = old_ids[i:i + 100]
+        if delete_records(logs_tid, chunk):
+            deleted += len(chunk)
+    return deleted
+
+
+def send_pending_notifications(schema):
+    """Send pending listings to every enabled channel of the owning account.
+
+    Idempotency:
+      1. per-channel ledger keys (ch:<id>:...) — a listing already delivered to
+         channel A is never resent there, even if channel B failed and the row
+         stays notified=false;
+      2. channel dispatch returns sent / assumed_sent / failed /
+         failed_permanent. Success is recorded in the ledger immediately;
+         permanent 4xx config errors settle the channel without blind retries;
+         retryable failures stay pending with a 5-minute log backoff;
+      3. MAX_SEND_PER_TICK caps network attempts per tick; remaining channels
+         are deferred to the next tick.
+
+    Filters (ignored seller / keyword / listing, watch notify off) and accounts
+    with no enabled channel are silenced (notified=true) and logged as skipped.
     """
-    stats = {"sent": 0, "healed": 0, "silenced": 0, "deferred": 0, "patch_ok": True}
+    stats = {"sent": 0, "healed": 0, "silenced": 0, "deferred": 0,
+             "patch_ok": True, "failed": 0}
+    listings_tid = schema["listings"]
+    settings_tid = schema["settings"]
+    admin_id = int(schema.get("admin_id") or 0)
 
-    st, wrows = nc_list_all(settings_tid, fields="title,notify")
+    st, wrows = nc_list_all(settings_tid, fields="Id,title,url,notify,owner_id")
     if st != 200:
         stats["patch_ok"] = False
         return stats
-    notify_by_title = {w.get("title"): bool(w.get("notify")) for w in wrows}
+    watch_by_id = {}
+    watch_by_owner_url = {}
+    notify_by_title = {}
+    for w in wrows:
+        wid = w.get("Id")
+        owner = _owner_or_admin(w.get("owner_id"), admin_id)
+        entry = {"Id": wid, "owner_id": owner,
+                 "title": w.get("title") or "",
+                 "url": (w.get("url") or "").strip(),
+                 "notify": bool(w.get("notify"))}
+        if wid not in (None, ""):
+            watch_by_id[str(wid)] = entry
+        if entry["url"]:
+            watch_by_owner_url[(owner, normalize_product_url(entry["url"]))] = entry
+        notify_by_title[entry["title"]] = entry["notify"]
 
-    ignored = load_ignored_sellers(ignored_sellers_tid)
-    ignored_kw_by_url = load_ignored_keywords(ignored_keywords_tid, settings_tid,
-                                              kw_fk_col)
+    ignored_sellers = load_ignored_sellers(schema["ignored_sellers"], admin_id)
+    ignored_listings = load_ignored_listings(schema.get("ignored_listings"), admin_id)
+    ignored_kw_by_watch = load_ignored_keywords(
+        schema["ignored_keywords"], settings_tid, schema.get("kw_fk_col"))
+    channels_by_owner = load_channels(schema.get("channels"), admin_id)
+    logs_tid = schema.get("logs")
 
     st, rows = nc_list_all(
         listings_tid,
-        fields="Id,title,price,condition,seller_name,product_url,image_url,"
-               "search_title,search_url,notified,skip_notify")
+        fields="Id,title,price,condition,seller_name,seller_url,product_url,"
+               "image_url,search_title,search_url,notified,skip_notify,"
+               "owner_id,watch_id,listed_at,first_seen_at")
     if st != 200:
         stats["patch_ok"] = False
         return stats
@@ -929,17 +1628,21 @@ def send_pending_notifications(listings_tid, settings_tid, ignored_sellers_tid,
         return stats
 
     ledger = load_ledger()
-    # 这些 key 在 NocoDB 里仍是 notified=false —— 账本哪怕过期也不许淘汰它们
+    # Ledger keys of rows still pending in NocoDB must never be TTL-evicted.
     protected = set()
     for r in pending:
+        owner = _owner_or_admin(r.get("owner_id"), admin_id)
         protected.update(ledger_keys(r))
+        for ch in channels_by_owner.get(owner, []):
+            protected.update(channel_ledger_keys(r, ch.get("Id"), owner))
+            protected.add(channel_fail_key(r, ch.get("Id"), owner))
+            protected.add(channel_perm_fail_key(r, ch.get("Id"), owner))
 
+    send_attempts = 0
     batch = []
+    log_rows = []
 
     def flush(force=False):
-        """写回标记。失败后本轮不再自动重试 —— 否则第 10 条失败后，之后每一条都会
-        再触发一次 60s 超时的 PATCH，一轮几十次能把容器拖到被 HEALTHCHECK 杀掉。
-        轮末用 force=True 再赌一次（只此一次）。"""
         if not batch or (not stats["patch_ok"] and not force):
             return
         if patch_listings(listings_tid, batch):
@@ -947,65 +1650,148 @@ def send_pending_notifications(listings_tid, settings_tid, ignored_sellers_tid,
         else:
             stats["patch_ok"] = False
 
+    def flush_logs():
+        if not log_rows:
+            return
+        chunk = log_rows[:]
+        del log_rows[:]
+        insert_notification_logs(logs_tid, chunk)
+
     try:
         for rec in pending:
             rid = rec.get("Id")
-            keys = ledger_keys(rec)
+            owner = _owner_or_admin(rec.get("owner_id"), admin_id)
+            wid = rec.get("watch_id")
+            watch = watch_by_id.get(str(wid)) if wid not in (None, "", 0, "0") else None
+            if watch is None:
+                watch = watch_by_owner_url.get(
+                    (owner, normalize_product_url(rec.get("search_url") or "")))
+            notify_on = watch["notify"] if watch else notify_by_title.get(
+                rec.get("search_title") or "", True)
+            channels = channels_by_owner.get(owner, [])
 
-            # 1) 账本命中：已发过，只补写标记（自愈，不重发）
-            if any(k in ledger for k in keys):
-                batch.append({"Id": rid, "notified": True})
-                stats["healed"] += 1
-                if len(batch) >= 25:
-                    flush()
-                continue
-
-            # 2) 忽略卖家 / 关键词：静默标记，不发
             seller = (rec.get("seller_name") or "").strip()
             title = (rec.get("title") or "").strip()
-            search_url = (rec.get("search_url") or "").strip()
-            kw_for_watch = ignored_kw_by_url.get(search_url, set())
-            if seller in ignored or title_matches_keyword(title, kw_for_watch):
-                # 不入账本：账本只记录「真的发到 Telegram 的」。批写失败时下一轮
-                # 会重新走这条分支（依旧不发），顺带把 skip_notify 一起补上。
-                batch.append({"Id": rid, "skip_notify": True, "notified": True})
+            kw_for_watch = ignored_kw_by_watch.get(
+                str(watch["Id"]) if watch else str(wid or ""), set())
+            norm_url = normalize_product_url(rec.get("product_url") or "")
+            skip_reason = None
+            mark_skip_flag = False
+            if seller and seller in ignored_sellers.get(owner, set()):
+                skip_reason, mark_skip_flag = "ignored_seller", True
+            elif title_matches_keyword(title, kw_for_watch):
+                skip_reason, mark_skip_flag = "ignored_keyword", True
+            elif norm_url and norm_url in ignored_listings.get(owner, set()):
+                skip_reason, mark_skip_flag = "ignored_listing", True
+            elif not notify_on:
+                skip_reason = "watch_notify_off"
+            if skip_reason:
+                b = {"Id": rid, "notified": True}
+                if mark_skip_flag:
+                    b["skip_notify"] = True
+                batch.append(b)
                 stats["silenced"] += 1
+                log_rows.append(_log_row(owner, rec, None, "skipped",
+                                         label=skip_reason))
+                if len(batch) >= 25:
+                    flush()
+                if len(log_rows) >= 100:
+                    flush_logs()
                 continue
 
-            # 3) 该 watch 关了 notify：同样静默标记
-            if not notify_by_title.get(rec.get("search_title") or "", True):
+            if not channels:
                 batch.append({"Id": rid, "notified": True})
                 stats["silenced"] += 1
+                log_rows.append(_log_row(owner, rec, None, "skipped",
+                                         label="no_enabled_channel"))
+                if len(batch) >= 25:
+                    flush()
+                if len(log_rows) >= 100:
+                    flush_logs()
                 continue
 
-            # 4) 本轮已达发送上限：留给下一 tick，账本里没有它，下轮会再挑到
-            if stats["sent"] >= MAX_SEND_PER_TICK:
+            delivered_ids = []
+            all_settled = True
+            deferred_this = False
+            had_work = False
+            perm_failed_any = False
+            for ch in channels:
+                cid = ch.get("Id")
+                ctype = (ch.get("channel_type") or "").strip().lower()
+                if is_channel_delivered(ledger, rec, ch, owner, admin_id):
+                    delivered_ids.append(cid)
+                    continue
+                pf = channel_perm_fail_key(rec, cid, owner)
+                if pf in ledger:
+                    perm_failed_any = True
+                    continue
+                fk = channel_fail_key(rec, cid, owner)
+                ft = ledger.get(fk)
+                if ft and (time.time() - ft) < SEND_RETRY_BACKOFF_SECONDS:
+                    all_settled = False
+                    continue
+                if send_attempts >= MAX_SEND_PER_TICK:
+                    deferred_this = True
+                    all_settled = False
+                    break
+                send_attempts += 1
+                had_work = True
+                try:
+                    status, code, detail = dispatch_channel(ch, rec)
+                except Exception as e:
+                    status, code, detail = "failed", None, f"{type(e).__name__}: {e}"
+                now_ts = time.time()
+                if status in ("sent", "assumed_sent"):
+                    for k in channel_ledger_keys(rec, cid, owner):
+                        ledger[k] = now_ts
+                    ledger.pop(fk, None)
+                    delivered_ids.append(cid)
+                    stats["sent"] += 1
+                    log_rows.append(_log_row(owner, rec, ch, status, code, detail))
+                    try:
+                        save_ledger(ledger, protected)
+                    except Exception as e:
+                        sys.stderr.write(f"ledger snapshot failed: {e}\n")
+                elif status == "failed_permanent":
+                    ledger.pop(fk, None)
+                    ledger[pf] = now_ts
+                    perm_failed_any = True
+                    stats["failed"] += 1
+                    log_rows.append(_log_row(owner, rec, ch, "failed", code, detail))
+                    try:
+                        save_ledger(ledger, protected)
+                    except Exception as e:
+                        sys.stderr.write(f"ledger snapshot failed: {e}\n")
+                else:
+                    ledger[fk] = now_ts
+                    all_settled = False
+                    stats["failed"] += 1
+                    log_rows.append(_log_row(owner, rec, ch, "failed", code, detail))
+                    try:
+                        save_ledger(ledger, protected)
+                    except Exception as e:
+                        sys.stderr.write(f"ledger snapshot failed: {e}\n")
+                if ctype == "telegram":
+                    time.sleep(SEND_INTERVAL_SECONDS)
+
+            if deferred_this:
                 stats["deferred"] += 1
                 continue
-
-            if send_listing_from_record(rec):
-                # 顺序：先记账本（内存）→ 再排入 batch → 最后落快照。这样快照失败
-                # 也不会丢掉「这条已经发出去了」这个事实。
-                now_ts = time.time()
-                for k in keys:
-                    ledger[k] = now_ts
+            if all_settled:
                 batch.append({"Id": rid, "notified": True})
-                stats["sent"] += 1
-                try:
-                    save_ledger(ledger, protected)      # 无 fsync 快照，毫秒级
-                except Exception as e:
-                    sys.stderr.write(f"ledger snapshot failed: {e}\n")
-                if len(batch) >= 10:
+                if not had_work and not perm_failed_any:
+                    stats["healed"] += 1
+                if len(batch) >= 25:
                     flush()
-            time.sleep(SEND_INTERVAL_SECONDS)
+            if len(log_rows) >= 100:
+                flush_logs()
     finally:
-        # 轮末：账本带 fsync + .bak 落盘，剩余标记一次批量 PATCH。
-        # 两者互相隔离：账本写失败也绝不能跳过 DB 写回。
         try:
             save_ledger(ledger, protected, durable=True)
         except Exception as e:
             sys.stderr.write(f"ledger durable save failed: {e}\n")
         flush(force=True)
+        flush_logs()
 
     return stats
 
@@ -1086,8 +1872,10 @@ def alert_on_health(ok, err):
 # --------------------------------------------------------------------------- #
 # Main loop
 # --------------------------------------------------------------------------- #
-def run_tick(listings_tid, settings_tid, ignored_sellers_tid, ignored_keywords_tid,
-             kw_fk_col, seen, last_run):
+def run_tick(schema, seen, last_run):
+    listings_tid = schema["listings"]
+    settings_tid = schema["settings"]
+    admin_id = int(schema.get("admin_id") or 0)
     failures = []
     new_total = 0
     checked_ids = []
@@ -1096,6 +1884,7 @@ def run_tick(listings_tid, settings_tid, ignored_sellers_tid, ignored_keywords_t
 
     for w in watches:
         wid = w.get("Id")
+        owner = _owner_or_admin(w.get("owner_id"), admin_id)
         interval_min = w.get("check_interval_minutes") or DEFAULT_INTERVAL_MIN
         interval_sec = max(int(interval_min), 1) * 60
         if wid in last_run and (now - last_run[wid]) < interval_sec:
@@ -1111,15 +1900,20 @@ def run_tick(listings_tid, settings_tid, ignored_sellers_tid, ignored_keywords_t
             continue
 
         first_seed = not w.get("last_checked_at")
-        fresh = [l for l in listings
-                 if PRODUCT_URL_TMPL.format(listing_id=l["listing_id"]) not in seen]
+        fresh = []
+        for l in listings:
+            url = PRODUCT_URL_TMPL.format(listing_id=l["listing_id"])
+            if (owner, normalize_product_url(url)) not in seen:
+                fresh.append(l)
 
         # 首次 seed: 静默归档 (notified=True)；后续新商品: 待发 (notified=False)
-        rows = [build_row(l, w, notified=first_seed) for l in fresh]
+        rows = [build_row(l, w, notified=first_seed, owner_id=owner)
+                for l in fresh]
         if rows:
             insert_listings(listings_tid, rows)
             for l in fresh:
-                seen.add(PRODUCT_URL_TMPL.format(listing_id=l["listing_id"]))
+                url = PRODUCT_URL_TMPL.format(listing_id=l["listing_id"])
+                seen.add((owner, normalize_product_url(url)))
 
         new_total += len(fresh)
         checked_ids.append(wid)
@@ -1131,8 +1925,7 @@ def run_tick(listings_tid, settings_tid, ignored_sellers_tid, ignored_keywords_t
     update_checked(settings_tid, checked_ids)
 
     # 归档完成后，统一发送待通知的记录（解耦：归档成功才通知）
-    notif = send_pending_notifications(listings_tid, settings_tid, ignored_sellers_tid,
-                                      ignored_keywords_tid, kw_fk_col)
+    notif = send_pending_notifications(schema)
 
     # 只有失败占比达到阈值才算整轮故障；单个 watch 偶发软限流不报故障。
     # 阈值 1.0 = 全部 watch 失败才 ok=false（默认）；0.0 = 任何失败都算。
@@ -1147,6 +1940,7 @@ def run_tick(listings_tid, settings_tid, ignored_sellers_tid, ignored_keywords_t
         "failed_watches": len(failures),
         "sent": notif.get("sent", 0), "healed": notif.get("healed", 0),
         "silenced": notif.get("silenced", 0), "deferred": notif.get("deferred", 0),
+        "failed_notifications": notif.get("failed", 0),
         "patch_ok": notif.get("patch_ok", True),
         "ledger_size": len(load_ledger())}
 
@@ -1160,26 +1954,35 @@ def main():
         write_health(False, f"{missing} not set")
         sys.exit(2)
 
-    (listings_tid, settings_tid, ignored_sellers_tid, ignored_keywords_tid,
-     kw_fk_col) = bootstrap()
-    seen = load_seen(listings_tid)
+    schema = bootstrap()
+    seen = load_seen(schema["listings"], schema["admin_id"])
     last_run = {}
+    last_log_cleanup = 0.0
 
-    sys.stderr.write(f"ready: listings={listings_tid} settings={settings_tid} "
-                     f"ignored_sellers={ignored_sellers_tid} "
-                     f"ignored_keywords={ignored_keywords_tid} seen={len(seen)}\n")
+    sys.stderr.write(
+        f"ready: listings={schema['listings']} settings={schema['settings']} "
+        f"ignored_sellers={schema['ignored_sellers']} "
+        f"ignored_keywords={schema['ignored_keywords']} "
+        f"users={schema['users']} channels={schema['channels']} "
+        f"logs={schema['logs']} admin_id={schema['admin_id']} "
+        f"seen={len(seen)}\n")
 
     while True:
         try:
-            ok, err, extra = run_tick(listings_tid, settings_tid,
-                                      ignored_sellers_tid, ignored_keywords_tid,
-                                      kw_fk_col, seen, last_run)
+            ok, err, extra = run_tick(schema, seen, last_run)
         except Exception as e:
             ok, err, extra = False, f"tick error: {e}", {}
         write_health(ok, err, extra)
         alert_on_health(ok, err)
+        if time.time() - last_log_cleanup >= 6 * 3600:
+            try:
+                deleted = cleanup_old_logs(schema["logs"])
+                if deleted:
+                    sys.stderr.write(f"log cleanup deleted {deleted} rows\n")
+            except Exception as e:
+                sys.stderr.write(f"log cleanup failed: {e}\n")
+            last_log_cleanup = time.time()
         time.sleep(TICK_SECONDS)
-
 
 if __name__ == "__main__":
     main()

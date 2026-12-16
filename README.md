@@ -1,6 +1,6 @@
 # carousell-monitor
 
-**Watch Carousell searches, archive every listing into NocoDB, and get a Telegram alert the moment something new appears.**
+**Watch Carousell searches, archive every listing into NocoDB, and get alerted on Telegram or a webhook the moment something new appears.**
 
 Self-hosted and free: one docker compose file, no scraping API, no paid service, no account anywhere except your own bot. Built for people who are tired of refreshing search pages all day — sneaker drops, camera gear, used furniture, car parts, uniform lots, whatever you are hunting for.
 
@@ -12,9 +12,10 @@ Self-hosted and free: one docker compose file, no scraping API, no paid service,
 
 - **Watches** any Carousell search URL you give it (sorted by *Recent*), on its own interval.
 - **Archives** every listing it sees into NocoDB — title, numeric price, condition, seller, link, and the product photo (grid view shows thumbnails). Deduplicated by product URL, so nothing is stored twice.
-- **Alerts** you on Telegram, one photo message per new listing, with the full details and a clickable link.
+- **Alerts** you on Telegram (one photo message per new listing) or a signed webhook — multiple notification channels per account.
 - **Stays quiet about the past.** The first time it sees a search it archives everything silently, so you are not flooded with 200 messages on setup. Only listings that appear *after* that first pass are alerted.
-- **Filters** — mute a seller everywhere, or mute keywords for one specific search (still archived, no alert).
+- **Filters** — mute a seller, a specific product, or keywords for one search (still archived, no alert).
+- **Web console (optional)** — OIDC login, multiple isolated accounts, add/remove watches and filters, manage notification channels, and an admin-only notification log. Pre-existing settings belong to the `ADMIN_EMAIL` account, which can read any other account in read-only "view as" mode. See [`docs/WEBUI.md`](docs/WEBUI.md).
 - **Tells you when it breaks.** If the container can no longer fetch, or the loop dies, you get a Telegram failure alert (after N consecutive failures, debounced) and a recovery notice when it works again.
 
 ## How it works
@@ -36,7 +37,9 @@ Self-hosted and free: one docker compose file, no scraping API, no paid service,
         Carousell search pages   api.telegram.org
 ```
 
-The monitor is an **outbound-only worker**: no inbound port, no web UI, nothing to expose to the internet. All state lives in NocoDB; you drive it from the NocoDB UI.
+The monitor is an **outbound-only worker**: no inbound port. All state lives in NocoDB. You can drive it from the NocoDB UI, or start the optional `carousell-webui` service (built from `web.py`, also stdlib only) which binds to `127.0.0.1` for a reverse proxy and calls the same NocoDB base.
+
+Each listing is sent to every enabled notification channel of the account that owns it (Telegram uses the global `TELEGRAM_BOT_TOKEN`; webhooks are POST JSON signed with HMAC-SHA256). Each channel has its own idempotency key, so a failure on one channel never duplicates another. Every send/skip/failure is written to `NotificationLogs` (visible to the admin in the web console).
 
 Each tick it:
 
@@ -56,6 +59,7 @@ More detail: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 | **Docker** | Engine 20.10+ with Compose v2 (`docker compose version`) — or Portainer, if you prefer a GUI |
 | **Telegram** | a free account (you create the bot in 60 seconds, see below) |
 | **Machine** | anything that stays on: NAS, VPS, Raspberry Pi, mini-PC, old laptop |
+| **OIDC provider** (web console only) | any OpenID Connect provider (authentik is what the docs use) for login |
 | **Skills** | being able to copy-paste commands and edit a text file |
 
 Disk: a few hundred MB (NocoDB + the listings database, which grows slowly). RAM: NocoDB wants ~300 MB, the monitor ~40 MB.
@@ -253,7 +257,11 @@ Keyword matching is a case-insensitive **substring of the title**, and it only a
 | `Settings` | your watch list | `title`, `url`, `enabled`, `notify`, `check_interval_minutes` (the monitor maintains `last_checked_at`) |
 | `IgnoredSellers` | global seller blocklist | `seller_name` |
 | `IgnoredKeywords` | per-search title blocklist | `watch` (link → `Settings`), `keyword` |
+| `IgnoredListings` | per-account product blocklist | `product_url` |
 | `Listings` | the archive — written by the monitor | read-only for you, except `notified` |
+| `Users` | web console accounts (OIDC) | created on first login; `role=admin` only for `ADMIN_EMAIL` |
+| `NotificationChannels` | per-account delivery targets | `channel_type` (`telegram`/`webhook`), `enabled`, target fields |
+| `NotificationLogs` | admin-only delivery audit | written by the monitor/web console; auto-pruned after `LOG_RETENTION_DAYS` |
 
 Full column reference: [`docs/NOCODB-SETUP.md`](docs/NOCODB-SETUP.md).
 
@@ -273,7 +281,7 @@ plus the listing photo above the text. The monitor downloads the image and uploa
 
 ## Configuration
 
-Everything below goes in `.env` (CLI) or in the stack's environment (Portainer). Only the first five are required. The tuning knobs all have working defaults — ignore them until you have a reason.
+Everything below goes in `.env` (CLI) or in the stack's environment (Portainer). The core monitor requires the NocoDB and Telegram values; the web-console block is required only if you start `carousell-webui` (it is started by default in `docker-compose.yml` and opt-in via `--profile webui` in the all-in-one file). Tuning knobs have working defaults — ignore them until you have a reason.
 
 | Variable | Default | What it does |
 |---|---|---|
@@ -290,6 +298,19 @@ Everything below goes in `.env` (CLI) or in the stack's environment (Portainer).
 | `ERROR_ALERT_AFTER` | `3` | consecutive failed ticks before the Telegram failure alert (debounce); one recovery notice follows when it clears |
 | `HEALTH_STALE_SECONDS` | `600` | a tick older than this marks the container unhealthy |
 | `TZ` | `Asia/Kuala_Lumpur` | container clock; timestamps written to NocoDB are UTC on purpose |
+| `ADMIN_EMAIL` | — | e-mail claim of the admin OIDC account (lowercase). Legacy rows with blank `owner_id` are migrated to this Users row; also seeds the legacy Telegram channel |
+| `WEBUI_BASE_URL` | — | public base URL of the web console, no trailing slash. OIDC redirect URI is `<WEBUI_BASE_URL>/auth/callback` |
+| `WEBUI_PORT` | `8788` | host port published on **127.0.0.1** for the web console (maps to container 8080) |
+| `SESSION_SECRET` | — | signs session + OIDC-state cookies; `openssl rand -hex 32`. Rotating it logs everyone out |
+| `SESSION_TTL_SECONDS` | `604800` | web session lifetime (7 days) |
+| `OIDC_ISSUER` | — | provider issuer URL, e.g. `https://auth.example.com/application/o/carousell-monitor/` |
+| `OIDC_CLIENT_ID` | — | OIDC client id |
+| `OIDC_CLIENT_SECRET` | — | OIDC client secret (confidential client) |
+| `OIDC_SCOPES` | `openid email profile` | requested scopes; `email` is required to identify/isolate accounts |
+| `WEBHOOK_TIMEOUT_SECONDS` | `10` | webhook connect/read timeout |
+| `WEBHOOK_MAX_RETRIES` | `2` | retry count for 408/429/5xx and connect failures (4xx except 408/429 is permanent) |
+| `WEBHOOK_ALLOW_PRIVATE_IP` | `false` | allow `http://` and private/loopback webhook targets (trusted LAN only); default rejects SSRF targets |
+| `LOG_RETENTION_DAYS` | `30` | admin notification log retention; `0` disables cleanup |
 
 Want a different schedule per search? That is `check_interval_minutes` in the `Settings` table, not an env var.
 
@@ -362,10 +383,10 @@ Yes — post something (or edit an existing listing's title/price: an edit somet
 Any Carousell page that renders the same listing grid works. Search URLs are what is tested.
 
 **Multiple people / multiple searches?**
-Everything is one monitor loop, one NocoDB base, one Telegram chat id. Add as many `Settings` rows as you like. For a second Telegram destination, run a second stack with its own bot and base.
+One monitor loop and one NocoDB base. Every row carries `owner_id` (the `Users.Id`), so each web-console account sees only its own watches, filters and notification channels. The `ADMIN_EMAIL` account can open other accounts read-only and see `NotificationLogs`. Without the web UI, everything belongs to the admin account and you can still add rows in NocoDB.
 
 **Do I need a reverse proxy / HTTPS?**
-No — the monitor has no inbound port. If you want the NocoDB UI reachable from outside your LAN, put it behind your reverse proxy of choice (Synology/nginx/Traefik/Caddy) and keep the token out of the URL.
+Not for the monitor — it has no inbound port. The optional web console listens on `127.0.0.1:8788` only; put it behind an HTTPS reverse proxy (nginx/Traefik/Caddy) and register `https://<host>/auth/callback` as the OIDC redirect URI. NocoDB access from outside the LAN needs the same treatment.
 
 **Does it work outside Malaysia?**
 It is written against `carousell.com.my` (Malaysia); the `.my` endpoints and the `RM` price format are baked in. Other Carousell country sites use the same page structure — change the two URL templates in `monitor.py` (`PRODUCT_URL_TMPL`, `SELLER_URL_TMPL`) and the search URL you paste into `Settings`.
@@ -375,7 +396,9 @@ Change the image tag in `docker-compose.allinone.yml`, `docker compose -f docker
 
 **Tests?**
 ```bash
-python test_pagination.py    # stdlib only, no network; exit 0 = pass
+python test_pagination.py      # monitor core + paging; exit 0 = pass
+python test_notifications.py   # multi-account channels, webhooks, logs
+python test_web.py             # OIDC login, isolation, admin view-as, CRUD
 ```
 
 ---
@@ -383,13 +406,16 @@ python test_pagination.py    # stdlib only, no network; exit 0 = pass
 ## Project layout
 
 ```
-monitor.py                     the whole monitor (stdlib only): bootstrap, fetch, NocoDB IO, Telegram
+monitor.py                     the monitor (stdlib only): bootstrap, fetch, NocoDB IO, channels, webhooks, logs
+web.py                         optional web console (stdlib only): OIDC login, per-account CRUD, admin logs
 healthcheck.py                 Docker HEALTHCHECK probe (reads /data/health.json)
 Dockerfile                     python:3.11-alpine, no dependencies, ~60 MB
-docker-compose.allinone.yml    NocoDB + monitor — start here
-docker-compose.yml             monitor only, joining an existing NocoDB on a shared network
+docker-compose.allinone.yml    NocoDB + monitor (+ optional webui profile) — start here
+docker-compose.yml             monitor (+ carousell-webui), joining an existing NocoDB on a shared network
 .env.example                   every setting, explained
-test_pagination.py             stdlib regression tests (run: python test_pagination.py)
+test_pagination.py             monitor core regression tests
+test_notifications.py          notification channels/webhook/log tests
+test_web.py                    web console end-to-end tests
 docs/                          the long-form guides
 AGENTS.md                      notes for AI coding agents working on this repo
 SECRETS.example.md             credential template (the real values stay out of git)
@@ -403,6 +429,7 @@ SECRETS.example.md             credential template (the real values stay out of 
 | [`docs/TELEGRAM-SETUP.md`](docs/TELEGRAM-SETUP.md) | you need the bot token or a group chat id |
 | [`docs/NOCODB-SETUP.md`](docs/NOCODB-SETUP.md) | you want to understand the tables before you fill them |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | you want to modify the code, or understand the compose file line by line |
+| [`docs/WEBUI.md`](docs/WEBUI.md) | you want the OIDC web console: setup, accounts, admin view-as, notification log, webhooks |
 | [`docs/OPERATIONS.md`](docs/OPERATIONS.md) | something is wrong, or it is time to back up / upgrade |
 | [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) | you have a symptom and want the decision tree |
 

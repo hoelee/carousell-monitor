@@ -647,6 +647,48 @@ finally:
     mon.http.client.HTTPSConnection = orig_conn
     _urllib_request.urlopen = _orig_urlopen_global
 
+print("\n-- insert_listings / parse_price: one dirty row must not poison the feed --")
+mon4 = load_monitor()
+_calls4 = []
+
+
+def _nc_dirty(method, path, body=None, **kw):
+    _calls4.append((method, path, body))
+    if isinstance(body, list) and len(body) > 1:
+        return 400, {"error": "ERR_DATABASE_OP_FAILED",
+                     "message": "Number is out of range for column 'price'."}
+    if isinstance(body, list) and body and (body[0].get("price") or 0) > 10_000_000:
+        return 400, {"error": "ERR_DATABASE_OP_FAILED",
+                     "message": "Number is out of range for column 'price'."}
+    return 200, {"list": body}
+
+
+mon4.nc = _nc_dirty
+_ins, _skip = mon4.insert_listings("tbl", [
+    {"product_url": "u1", "price": 1.0},
+    {"product_url": "u2", "price": 123456789.0},
+    {"product_url": "u3", "price": 2.0},
+])
+check("batch 400 falls back to per-row writes", len(_calls4) == 4, f"calls={len(_calls4)}")
+check("good rows still inserted", _ins == 2, f"inserted={_ins}")
+check("dirty row skipped instead of raising", _skip == 1, f"skipped={_skip}")
+
+
+def _nc_401(method, path, body=None, **kw):
+    return 401, {"error": "ERR_AUTHENTICATION_REQUIRED"}
+
+
+mon4.nc = _nc_401
+_raised = False
+try:
+    mon4.insert_listings("tbl", [{"product_url": "u1"}, {"product_url": "u2"}])
+except RuntimeError:
+    _raised = True
+check("non-400 systemic error still raises", _raised)
+check("parse_price drops junk RM123,456,789", mon4.parse_price("RM123,456,789") is None)
+check("parse_price keeps RM18", mon4.parse_price("RM18") == 18.0)
+check("parse_price keeps RM1,250.50", mon4.parse_price("RM1,250.50") == 1250.5)
+
 print("\n" + "=" * 62)
 if FAILURES:
     print(f"FAILED ({len(FAILURES)}): " + "; ".join(FAILURES))

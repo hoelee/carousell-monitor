@@ -488,7 +488,7 @@ def tick_test():
     db = FakeDB({"L": [], "S": [w]})
     m.nc = db
     inserted = []
-    m.insert_listings = lambda tid, rows: (inserted.extend(rows), None)[1]
+    m.insert_listings = lambda tid, rows: ((inserted.extend(rows), (len(rows), 0))[1])
     m.send_pending_notifications = lambda schema: {}
     ok, err, extra = m.run_tick(
         {"listings": "L", "settings": "S", "ignored_sellers": "IS",

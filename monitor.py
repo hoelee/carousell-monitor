@@ -797,6 +797,9 @@ def fetch_listings(search_url):
     return out
 
 
+MAX_PRICE = 10_000_000  # NocoDB price 列是 Decimal(10,2)，上限 99,999,999.99；
+# 超过 10M 的解析结果基本是 "RM123,456,789" 这类垃圾/钓鱼标价，直接丢弃。
+
 def parse_price(s):
     if not s:
         return None
@@ -804,9 +807,12 @@ def parse_price(s):
     if not t:
         return None
     try:
-        return round(float(t), 2)
+        v = round(float(t), 2)
     except ValueError:
         return None
+    if v < 0 or v > MAX_PRICE:
+        return None
+    return v
 
 
 def mimetype_for(url):
@@ -979,11 +985,33 @@ def load_watches(settings_tid):
 
 
 def insert_listings(listings_tid, rows):
+    """批量插入 listings；单条脏数据不能毒化整批。
+
+    批量 POST 失败时降级为逐行写入：HTTP 400（例如 price 超出 NocoDB
+    Decimal 列范围）只跳过并记录该行，其他行照常入库；非 400 的系统性
+    错误（401/5xx）仍然抛出，让 health 反映真实故障。
+    返回 (inserted, skipped)。
+    """
     if not rows:
-        return
+        return 0, 0
     st, out = nc("POST", f"/api/v2/tables/{listings_tid}/records", rows)
-    if st != 200:
-        raise RuntimeError(f"insert listings failed: {out}")
+    if st == 200:
+        return len(rows), 0
+    sys.stderr.write(f"insert listings batch HTTP {st}: {str(out)[:200]}; retrying row by row\n")
+    inserted = 0
+    skipped = 0
+    for row in rows:
+        st1, out1 = nc("POST", f"/api/v2/tables/{listings_tid}/records", [row])
+        if st1 == 200:
+            inserted += 1
+            continue
+        if st1 == 400:
+            skipped += 1
+            sys.stderr.write(
+                f"skip bad listing row ({row.get('product_url')}): HTTP 400 {str(out1)[:200]}\n")
+            continue
+        raise RuntimeError(f"insert listings failed: HTTP {st1} {out1}")
+    return inserted, skipped
 
 
 def update_checked(settings_tid, watch_ids):
@@ -1978,6 +2006,7 @@ def run_tick(schema, seen, last_run):
     admin_id = int(schema.get("admin_id") or 0)
     failures = []
     new_total = 0
+    skipped_rows = 0
     checked_ids = []
     watches = load_watches(settings_tid)
     now = time.time()
@@ -2010,7 +2039,8 @@ def run_tick(schema, seen, last_run):
         rows = [build_row(l, w, notified=first_seed, owner_id=owner)
                 for l in fresh]
         if rows:
-            insert_listings(listings_tid, rows)
+            _, skipped = insert_listings(listings_tid, rows)
+            skipped_rows += skipped
             for l in fresh:
                 url = PRODUCT_URL_TMPL.format(listing_id=l["listing_id"])
                 seen.add((owner, normalize_product_url(url)))
@@ -2037,7 +2067,7 @@ def run_tick(schema, seen, last_run):
         err = f"[partial {len(failures)}/{n}] " + err
     return ok, err, {
         "watch_count": n, "new_this_tick": new_total,
-        "failed_watches": len(failures),
+        "failed_watches": len(failures), "skipped_rows": skipped_rows,
         "sent": notif.get("sent", 0), "healed": notif.get("healed", 0),
         "silenced": notif.get("silenced", 0), "deferred": notif.get("deferred", 0),
         "failed_notifications": notif.get("failed", 0),
